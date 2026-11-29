@@ -16033,12 +16033,32 @@ async function processCsvImportJob(job) {
         rows.map((row) => getStockCounterKey(row.sku, row.size))
       );
 
-      const { data: existingRows, error: existingError } = await supabase
-        .from("consignment_inventory")
-        .select("id, sku, size, quantity")
-        .eq("seller_record_id", job.seller_record_id);
+      /*
+       * FIXED - read every row, page by page.
+       *
+       * One select returns at most 1,000 rows. SE-00035 has 1,124, so the
+       * rows past the first thousand were never compared with the CSV and
+       * kept whatever quantity they had: U9060WHT 38 stayed at 1 through
+       * every replace from 06-11 on, although it was in none of them, and
+       * was sold on Woovin (ORD-035471, 27-11-2026). Ordered by id so the
+       * pages neither overlap nor skip.
+       */
+      const existingRows = [];
 
-      if (existingError) throw existingError;
+      for (let from = 0; ; from += 1000) {
+        const { data: page, error: existingError } = await supabase
+          .from("consignment_inventory")
+          .select("id, sku, size, quantity")
+          .eq("seller_record_id", job.seller_record_id)
+          .order("id", { ascending: true })
+          .range(from, from + 999);
+
+        if (existingError) throw existingError;
+
+        existingRows.push(...(page || []));
+
+        if (!page || page.length < 1000) break;
+      }
 
       for (const existing of existingRows || []) {
         const key = getStockCounterKey(existing.sku, existing.size);
