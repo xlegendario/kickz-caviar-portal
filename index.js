@@ -11173,6 +11173,8 @@ function consignmentInteractionHandler(client) {
       !customId.startsWith("deny_member_wtb_kc:") &&
       !customId.startsWith("accept_member_wtb_kc_offer:") &&
       !customId.startsWith("deny_member_wtb_kc_offer:") &&
+      !customId.startsWith("accept_store_own_stock:") &&
+      !customId.startsWith("deny_store_own_stock:") &&
       !customId.startsWith("request_member_wtb_label:") &&
       !customId.startsWith("accept_member_wtb_buyer_offer:") &&
       !customId.startsWith("decline_member_wtb_buyer_offer:") &&
@@ -12812,6 +12814,37 @@ function consignmentInteractionHandler(client) {
       return;
     }
     
+    if (customId.startsWith("accept_store_own_stock:")) {
+      const [, orderRecordId, unitRecordId] = customId.split(":");
+
+      await interaction.deferUpdate().catch(() => {});
+
+      const outcome = await acceptStoreOwnStockOffer(orderRecordId, unitRecordId).catch((err) => ({
+        ok: false,
+        said: `❌ Could not link: ${err.message}`
+      }));
+
+      await safeEditInteractionMessage(interaction, {
+        content: outcome.said,
+        embeds: interaction.message.embeds,
+        components: []
+      });
+
+      return;
+    }
+
+    if (customId.startsWith("deny_store_own_stock:")) {
+      await interaction.deferUpdate().catch(() => {});
+
+      await safeEditInteractionMessage(interaction, {
+        content: `❌ Denied by ${interaction.user?.username || "KC"} - the order keeps looking for another source.`,
+        embeds: interaction.message.embeds,
+        components: []
+      });
+
+      return;
+    }
+
     if (customId.startsWith("deny_member_wtb_kc_offer:")) {
       await safeEditInteractionMessage(interaction, {
         content: "❌ KC denied this Member WTB offer.",
@@ -35247,6 +35280,29 @@ app.post("/api/dashboard/request-label", async (req, res) => {
  * This is the road the Request Label button takes: marketplaces get their own
  * label, a store is asked for one.
  */
+// Called by autoAllocateBestUnit - see sendStoreOwnStockOffer.
+app.post("/api/internal/own-stock-store-offer", async (req, res) => {
+  const refusal = serviceCallRefusal(req);
+
+  if (refusal) {
+    return res.status(refusal.status).json({ error: refusal.error });
+  }
+
+  const orderRecordId = asText(req.body?.order_record_id);
+  const unitRecordId = asText(req.body?.unit_record_id);
+
+  if (!/^rec[A-Za-z0-9]{14}$/.test(orderRecordId) || !/^rec[A-Za-z0-9]{14}$/.test(unitRecordId)) {
+    return res.status(400).json({ error: "Missing or invalid order_record_id / unit_record_id" });
+  }
+
+  try {
+    res.json(await sendStoreOwnStockOffer(orderRecordId, unitRecordId));
+  } catch (err) {
+    console.error(`Own stock store offer for ${orderRecordId} failed:`, err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post("/api/consignment/request-label", async (req, res) => {
   const refusal = serviceCallRefusal(req);
 
@@ -45835,6 +45891,205 @@ async function findAvailableKcUnitForMemberWtb(sku, size) {
     .firstPage();
 
   return rows[0] || null;
+}
+
+/*
+ * Our own pair, below its floor, for a store order.
+ *
+ * autoAllocateBestUnit links an Own Stock unit to an Auto Offer Accept store
+ * only when the store's Maximum Buying Price reaches the unit's Minimum
+ * Selling Price. When it does not, the pair stayed on the shelf and the
+ * order went out to consignors - for UNION, our own store, that meant asking
+ * KicksbyMattie for a pair we already had (ORD-036161, CS-008814, EUR 2.50
+ * short).
+ *
+ * Linking anyway could sell at a loss, so it is put to us instead: an offer
+ * in the KC offer channel with what the store pays, our floor, our cost and
+ * the profit, and Accept / Deny. The order keeps going to consignors in the
+ * meantime; whoever is first wins, and Accept refuses once the order has a
+ * unit.
+ */
+function ownStockStorePrice(orderFields, unitFields) {
+  const gross = Number(orderFields["Maximum Buying Price"]);
+
+  if (!Number.isFinite(gross) || gross <= 0) return null;
+
+  const vatType = asText(unitFields["VAT Type"]);
+  const net = /vat\s*0|vat\s*21|vat0|vat21/i.test(vatType) ? gross / 1.21 : gross;
+
+  return { gross, net: Math.round(net * 100) / 100, vatType };
+}
+
+function firstOf(value) {
+  return Array.isArray(value) ? asText(value[0]) : asText(value);
+}
+
+async function sendStoreOwnStockOffer(orderRecordId, unitRecordId) {
+  if (!BUYING_KC_OFFER_REQUESTS_CHANNEL_ID) {
+    return { ok: false, reason: "missing BUYING_KC_OFFER_REQUESTS_CHANNEL_ID" };
+  }
+
+  const [order, unit] = await Promise.all([
+    airtable(ORDERS_TABLE).find(orderRecordId),
+    airtable(INVENTORY_UNITS_TABLE).find(unitRecordId)
+  ]);
+
+  const of = order.fields || {};
+  const uf = unit.fields || {};
+
+  if (uf["Own Stock?"] !== true) return { ok: false, reason: "not_own_stock" };
+
+  const price = ownStockStorePrice(of, uf);
+
+  if (!price) return { ok: false, reason: "no_maximum_buying_price" };
+
+  const cost = Number(uf["Purchase Price"]);
+  const floor = Number(uf["Minimum Selling Price"]);
+  const profit = Number.isFinite(cost) ? price.net - cost : null;
+  const euro = (n) => (Number.isFinite(n) ? moneySmartValue(Number(n).toFixed(2)) : "—");
+
+  await initKickzDealDiscord();
+
+  const channel = await kickzDealDiscordClient.channels.fetch(BUYING_KC_OFFER_REQUESTS_CHANNEL_ID);
+
+  const message = await channel.send({
+    embeds: [{
+      title: "🟡 Own Stock Below Floor - Store Order",
+      description: [
+        `**${asText(of["Product Name"]) || "—"}**`,
+        "",
+        `**Order:** ${asText(of["Order ID"]) || orderRecordId} - ${firstOf(of["Store Name"]) || "—"}`,
+        `**SKU:** ${asText(of["SKU"]) || "—"}`,
+        `**Size:** ${asText(of["Size"]) || "—"}`,
+        `**Unit:** ${asText(uf["Item ID"]) || unitRecordId} (${price.vatType || "—"})`,
+        "",
+        `**Store pays:** ${euro(price.gross)}${price.net !== price.gross ? ` (${euro(price.net)} ex VAT)` : ""}`,
+        `**Our minimum:** ${euro(floor)}`,
+        `**Our cost:** ${euro(cost)}`,
+        `**Profit:** ${profit == null ? "—" : `${profit < 0 ? "🔴 " : ""}${euro(profit)}`}`,
+        "",
+        "Accept links our pair at the store's price and requests the label. " +
+          "Until then the order keeps looking for a consignor."
+      ].join("\n"),
+      color: profit != null && profit < 0 ? 0xe74c3c : 0xf1c40f,
+      footer: { text: `Order: ${orderRecordId} | Unit: ${unitRecordId}` },
+      timestamp: new Date().toISOString()
+    }],
+    components: [{
+      type: 1,
+      components: [
+        {
+          type: 2,
+          style: 3,
+          label: `Accept ${euro(price.gross)}`,
+          custom_id: `accept_store_own_stock:${orderRecordId}:${unitRecordId}`
+        },
+        {
+          type: 2,
+          style: 4,
+          label: "Deny",
+          custom_id: `deny_store_own_stock:${orderRecordId}`
+        }
+      ]
+    }]
+  });
+
+  return { ok: true, channel_id: message.channelId, message_id: message.id };
+}
+
+async function acceptStoreOwnStockOffer(orderRecordId, unitRecordId) {
+  const [order, unit] = await Promise.all([
+    airtable(ORDERS_TABLE).find(orderRecordId),
+    airtable(INVENTORY_UNITS_TABLE).find(unitRecordId)
+  ]);
+
+  const of = order.fields || {};
+  const uf = unit.fields || {};
+  const orderId = asText(of["Order ID"]) || orderRecordId;
+  const itemId = asText(uf["Item ID"]) || unitRecordId;
+
+  if (firstOf(of["Linked Inventory Unit"])) {
+    return { ok: false, said: `❌ ${orderId} already has a unit - nothing linked.` };
+  }
+
+  const status = asText(of["Fulfillment Status"]);
+
+  if (!["Pending", "Outsource"].includes(status)) {
+    return { ok: false, said: `❌ ${orderId} is on ${status} - nothing linked.` };
+  }
+
+  if (asText(uf["Availability Status"]) !== "Available" || uf["Own Stock?"] !== true) {
+    return { ok: false, said: `❌ ${itemId} is no longer an available own pair.` };
+  }
+
+  const price = ownStockStorePrice(of, uf);
+
+  if (!price) return { ok: false, said: `❌ ${orderId} has no Maximum Buying Price.` };
+
+  // The same writes autoAllocateBestUnit makes for an own pair: no purchase
+  // is booked and no consignor is asked.
+  await airtable(ORDERS_TABLE).update(orderRecordId, {
+    "Linked Inventory Unit": [unitRecordId],
+    "Fulfillment Status": "Allocated",
+    "Final Buying Price": price.net,
+    Notes: "Own stock below its floor, accepted in the KC offer channel."
+  });
+
+  await airtable(INVENTORY_UNITS_TABLE).update(unitRecordId, {
+    "Availability Status": "Reserved",
+    "Selling Price": price.net,
+    "Selling Method": "Plug & Play"
+  });
+
+  // Consignors asked for this order lose the round.
+  const nowIso = new Date().toISOString();
+  const { data: competing } = await supabase
+    .from("consignment_offers")
+    .update({ status: "closed", closed_at: nowIso, updated_at: nowIso })
+    .eq("order_record_id", orderRecordId)
+    .in("status", ["open", "store_pending"])
+    .select("id, discord_channel_id, discord_message_id");
+
+  for (const offer of competing || []) {
+    if (!offer.discord_channel_id || !offer.discord_message_id) continue;
+
+    await disableConsignmentDiscordButtons(
+      offer.discord_channel_id,
+      offer.discord_message_id,
+      "❌ This order was matched with another seller."
+    ).catch(() => {});
+  }
+
+  await closeCompetingCountersForOrder(orderRecordId, "").catch((err) =>
+    console.error(`${orderId}: competing counters not closed:`, err.message)
+  );
+
+  if (AIRTABLE_DISCORD_UPDATES_URL) {
+    fetch(AIRTABLE_DISCORD_UPDATES_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        trigger_type: "disable-offer-messages",
+        store_name: firstOf(of["Store Name"]),
+        record_id: orderRecordId,
+        content: "✅ **Deal confirmed.** This order is being fulfilled.",
+        disable_edit: true
+      })
+    }).catch(() => {});
+  }
+
+  let label = "label requested";
+
+  try {
+    await requestConsignmentShippingLabel(orderRecordId);
+  } catch (err) {
+    label = `label NOT requested: ${err.message}`;
+  }
+
+  return {
+    ok: true,
+    said: `✅ ${itemId} linked to ${orderId} at ${moneySmartValue(price.gross.toFixed(2))} - ${label}.`
+  };
 }
 
 async function sendBuyingKcOfferRequest({ memberWtbRecordId, fields }) {
