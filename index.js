@@ -9438,8 +9438,27 @@ async function resolveMemberWtbAgreedBuyerPrice({
     return { price: fromMaxPrice, via: "max_price_fallback" };
   }
 
+  /*
+   * FIXED - back to the net figure every other route writes.
+   *
+   * calculateMemberWtbBuyerEquivalent answers in what the buyer sees: for a
+   * Dutch buyer of VAT0 or VAT21 stock that includes 21% VAT. "Final Buying
+   * Price" is net - the Max Price route above and resolveMemberWtbBuyerPrice
+   * both write it net, and the Airtable "Invoice Price" formula adds the 21%
+   * on top. Written gross, the VAT went on twice: MWTB-000598 (01-12-2026),
+   * consignor countered 57.50, buyer agreed 81.68 incl. VAT and was put on
+   * an invoice of 98.83, with a unit showing 24.18 profit instead of 10.
+   *
+   * A reverse-charge buyer and Margin stock are already net in that answer.
+   */
+  const carriesDutchVat =
+    (roundVatType === "VAT0" || roundVatType === "VAT21") &&
+    !memberWtbIsReverseCharge(memberFields);
+
+  const net = carriesDutchVat ? agreed / 1.21 : agreed;
+
   return {
-    price: Math.round(agreed * 100) / 100,
+    price: Math.round(net * 100) / 100,
     via: "accepted_seller_counter"
   };
 }
@@ -9456,10 +9475,17 @@ async function resolveMemberWtbAgreedBuyerPrice({
 function assertMemberWtbLeavesMargin({
   memberWtbRecordId,
   buyerPrice,
-  payout
+  payout,
+  payoutVatType = ""
 }) {
   if (!Number.isFinite(payout) || payout <= 0) return;
-  if (!Number.isFinite(buyerPrice) || buyerPrice > payout) return;
+
+  // The buyer price is net; a VAT21 consignor's payout includes VAT we
+  // reclaim. Compared as they were, a VAT21 deal with a healthy margin
+  // (payout 121, buyer 110 net) read as a loss and was refused.
+  const payoutNet = asText(payoutVatType) === "VAT21" ? payout / 1.21 : payout;
+
+  if (!Number.isFinite(buyerPrice) || buyerPrice > payoutNet) return;
 
   throw new Error(
     `Member WTB ${memberWtbRecordId}: refusing to book a deal with no margin - ` +
@@ -9491,7 +9517,8 @@ async function bookMemberWtbConsignmentDeal({ offer: lockedOffer, memberWtbRecor
   assertMemberWtbLeavesMargin({
     memberWtbRecordId,
     buyerPrice: finalBuyingPrice,
-    payout: Number(lockedOffer.offer_price)
+    payout: Number(lockedOffer.offer_price),
+    payoutVatType: vatType
   });
 
   console.log(
@@ -46867,7 +46894,8 @@ app.post('/api/member-wtb/process-seller-offer', async (req, res) => {
     assertMemberWtbLeavesMargin({
       memberWtbRecordId,
       buyerPrice: finalBuyingPrice,
-      payout: purchasePrice
+      payout: purchasePrice,
+      payoutVatType: vatType
     });
 
     const memberWtbId =
