@@ -17169,7 +17169,19 @@ async function pickBrokerConsignor(line) {
     if (id) timesAsked.set(id, (timesAsked.get(id) || 0) + 1);
   }
 
+  /*
+   * The broker's own choice of who to ask.
+   *
+   * Cheapest is the rule, but not always the right one: two consignors at
+   * the same price and only one of them is the man this buyer deals with
+   * (EXTD-000197, 02-12-2026 - SneakerMik's deal went half to Tomas Dong at
+   * an equal ask, and the rounds had to be withdrawn by hand). When a line
+   * names somebody, only he is asked - never quietly the next one.
+   */
+  const only = asText(line.preferred_seller_id).toUpperCase();
+
   return (stock || [])
+    .filter((row) => !only || asText(row.seller_id).toUpperCase() === only)
     .filter((row) => (timesAsked.get(asText(row.id)) || 0) < Number(row.quantity || 0))
     .filter((row) => allowed.includes(asText(row.vat_type)))
     // Partner stock: ours already, nobody to ask.
@@ -17216,8 +17228,12 @@ app.post("/api/internal/broker/offer", async (req, res) => {
     const pick = await pickBrokerConsignor(line);
 
     if (!pick) {
+      const only = asText(line.preferred_seller_id);
+
       return res.status(409).json({
-        error: "Nobody is left holding this pair who has not been asked already."
+        error: only
+          ? `${only} has none of this pair left to ask for. Pick somebody else on the line, or leave it to the cheapest.`
+          : "Nobody is left holding this pair who has not been asked already."
       });
     }
 
