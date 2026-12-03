@@ -35182,36 +35182,37 @@ async function postLabelRequestForOrder(orderRecordId) {
   const mf = merchantRecord.fields || {};
 
   /*
-   * Our own pair for a store whose labels we make: nobody to ask.
+   * A pair on our shelf for a store whose labels we make: nobody to ask.
    *
    * The request below lands in the store's label channel and waits for the
    * store to send a label. A Labels On Contract store does not make labels,
-   * we do, so an own pair linked to a UNION order sat on Requested Label
-   * with nothing coming (ORD-036161). The pair is on our shelf, so the WMS
-   * makes the label the way the parcel scan does. Only for an own pair: a
-   * consignor's pair leaves from his address and gets his label from the
-   * WMS through his own Request Label button.
+   * we do, so a pair of ours linked to a UNION order sat on Requested Label
+   * with nothing coming (ORD-036161, and ORD-034022: a Vinted pair, bought
+   * outright and on the shelf, but without "Own Stock?").
+   *
+   * Whether the pair is here is the WMS's question - it keeps the list of
+   * sellers whose pairs come to the warehouse, and Receive Pairs goes by
+   * the same rule - so it is asked with only_if_here and makes the label
+   * when the answer is yes. "Not here" is a consignor shipping from his own
+   * address: he gets the usual request below.
    */
   if (mf["Labels On Contract?"] === true) {
-    const unitId = Array.isArray(f["Linked Inventory Unit"]) ? f["Linked Inventory Unit"][0] : "";
-    const unit = unitId ? await airtable(INVENTORY_UNITS_TABLE).find(unitId).catch(() => null) : null;
+    const made = await fetch(`${LOJIQ_WMS_BASE_URL.replace(/\/$/, "")}/api/contract-store-label`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-kc-secret": process.env.COUNTER_OFFERS_SECRET || ""
+      },
+      body: JSON.stringify({ record_id: orderRecord.id, only_if_here: true })
+    });
 
-    if (unit?.fields?.["Own Stock?"] === true) {
-      const made = await fetch(`${LOJIQ_WMS_BASE_URL.replace(/\/$/, "")}/api/contract-store-label`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-kc-secret": process.env.COUNTER_OFFERS_SECRET || ""
-        },
-        body: JSON.stringify({ record_id: orderRecord.id })
-      });
+    const madeData = await made.json().catch(() => ({}));
 
-      const madeData = await made.json().catch(() => ({}));
+    if (!made.ok) {
+      throw fail(`Contract label for ${orderId} failed: ${madeData.error || made.status}`, 500);
+    }
 
-      if (!made.ok) {
-        throw fail(`Contract label for ${orderId} failed: ${madeData.error || made.status}`, 500);
-      }
-
+    if (madeData.not_here !== true) {
       return { ok: true, contract_label: true, order_id: orderId, carrier: madeData.carrier || null };
     }
   }
