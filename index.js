@@ -20522,6 +20522,31 @@ app.post("/api/internal/forwarding/get", async (req, res) => {
  * after that is the machinery every label goes through, so the order lands
  * in Pack & Ship the same way any other does.
  */
+/*
+ * The moment the pair landed with us, for Seller Payouts (04-12-2026). A
+ * consignor who ships to the warehouse first sees "delivered" when we have
+ * it, so his payout runs from this scan (plus two days of handling) rather
+ * than from the buyer's delivery. The first scan counts; a failed write is
+ * logged and must not stop the label.
+ */
+async function recordInboundArrival(orderRecordId, fields) {
+  const reference = asText(fields["Order ID"]);
+  if (!/^(ORD|MWTB)-d+$/i.test(reference)) return;
+
+  const { error } = await supabase
+    .from("inbound_arrivals")
+    .upsert([{
+      reference,
+      order_record_id: orderRecordId,
+      tracking_number: asText(fields["Inbound Tracking Number"]),
+      seller_id: asText(Array.isArray(fields["Via Warehouse Sellers"]) ? fields["Via Warehouse Sellers"][0] : fields["Via Warehouse Sellers"]),
+      received_at: new Date().toISOString(),
+      source: "wms_scan"
+    }], { onConflict: "reference", ignoreDuplicates: true });
+
+  if (error) console.error(`Inbound arrival of ${reference} not recorded:`, error.message);
+}
+
 app.post("/api/internal/marketplace/label-after-arrival", async (req, res) => {
   if (!hasInternalSecret(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -20537,6 +20562,8 @@ app.post("/api/internal/marketplace/label-after-arrival", async (req, res) => {
     const record = await airtable(ORDERS_TABLE).find(orderRecordId);
     const fields = record.fields || {};
     const marketplace = asText(fields["Marketplace"]);
+
+    await recordInboundArrival(orderRecordId, fields);
 
     if (marketplace !== "Woovin") {
       return res.status(400).json({ error: `${marketplace || "This order"} has no label to fetch on arrival` });
