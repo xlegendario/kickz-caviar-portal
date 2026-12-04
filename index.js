@@ -20531,7 +20531,7 @@ app.post("/api/internal/forwarding/get", async (req, res) => {
  */
 async function recordInboundArrival(orderRecordId, fields) {
   const reference = asText(fields["Order ID"]);
-  if (!/^(ORD|MWTB)-d+$/i.test(reference)) return;
+  if (!/^(ORD|MWTB)-\d+$/i.test(reference)) return;
 
   const { error } = await supabase
     .from("inbound_arrivals")
