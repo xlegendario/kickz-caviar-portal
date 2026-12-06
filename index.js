@@ -13964,11 +13964,13 @@ if (!SESSION_SECRET) {
 /*
  * The Lojiq shop as the API serves it (GET /api/v1/catalog, POST /orders).
  *
- * The same catalogue, the same cache and the same price a store sees in its
- * shop, flattened to one row per SKU and size. One difference, asked for by
- * the partners who pull it: the price is net. A VAT type is shown here as the
- * shop's VAT-inclusive price taken back to net at the rate that was added;
- * margin goods carry no VAT and stand as they are. `taxation` says which.
+ * The same catalogue, the same cache and the same prices a store sees in its
+ * shop, flattened to one row per SKU and size, always net of VAT:
+ *   - margin goods at the shop price, which is the same in every view;
+ *   - VAT goods at the "B2B Only" price, the shop's own excl.-VAT figure.
+ *     A store without a VAT ID cannot use B2B Only, so for them the All
+ *     Inventory price is taken back to net instead.
+ * `taxation` is how the pair is invoiced to this store, not how we bought it.
  */
 const sellerApiCatalogRows = new WeakMap();
 
@@ -13994,47 +13996,68 @@ function sellerApiTaxation(vatType, buyerIsDutch) {
 }
 
 async function getSellerApiBuyer(sellerRecordId) {
-  if (!sellerRecordId) return { buyerVatRate: null, buyerIsDutch: false };
+  if (!sellerRecordId) return { buyerVatRate: null, buyerIsDutch: false, hasVatId: false };
 
   const seller = await airtable(SELLERS_TABLE).find(sellerRecordId).catch(() => null);
   const rate = Number(seller?.get?.("Sellers VAT Rate"));
 
   return {
     buyerVatRate: Number.isFinite(rate) && rate > 0 ? rate : null,
-    buyerIsDutch: isDutchClientCountry(seller?.get?.("Country"))
+    buyerIsDutch: isDutchClientCountry(seller?.get?.("Country")),
+    hasVatId: Boolean(asText(seller?.get?.("VAT ID")))
   };
 }
 
+function sellerApiSizePrices(products) {
+  const prices = new Map();
+
+  for (const product of products || []) {
+    for (const size of product.sizes || []) {
+      const price = Number(size.lowest_price);
+
+      if (product.sku && size.size && price > 0) {
+        prices.set(`${normalizeSku(product.sku)}|${getBuyingSizeKey(size.size)}`, price);
+      }
+    }
+  }
+
+  return prices;
+}
+
 async function getSellerApiCatalogRows(sellerRecordId) {
-  const [{ buyerVatRate, buyerIsDutch }, storeMargin, sources] = await Promise.all([
+  const [buyer, storeMargin, sources] = await Promise.all([
     getSellerApiBuyer(sellerRecordId),
     getStoreMarginForSeller(sellerRecordId),
     getBuyingMasterSources()
   ]);
+  const { buyerVatRate, buyerIsDutch, hasVatId } = buyer;
+  const viewOptions = { viewerSellerRecordId: sellerRecordId, buyerVatRate, storeMargin };
 
-  const built = getBuyingProductsCached(sources, {
-    viewerSellerRecordId: sellerRecordId,
-    inventoryType: "all",
-    buyerVatRate,
-    storeMargin
-  });
+  const built = getBuyingProductsCached(sources, { ...viewOptions, inventoryType: "all" });
 
-  const cacheKey = buyerIsDutch ? "nl" : "abroad";
-  const cachedByRegime = sellerApiCatalogRows.get(built.full) || new Map();
-  const cached = cachedByRegime.get(cacheKey);
+  const cacheKey = `${buyerIsDutch ? "nl" : "abroad"}|${hasVatId ? "b2b" : "all"}`;
+  const cachedByBuyer = sellerApiCatalogRows.get(built.full) || new Map();
+  const cached = cachedByBuyer.get(cacheKey);
 
   if (cached) return cached;
+
+  const b2bPrices = hasVatId
+    ? sellerApiSizePrices(getBuyingProductsCached(sources, { ...viewOptions, inventoryType: "b2b" }).full)
+    : new Map();
 
   const rows = [];
 
   for (const product of built.full) {
     for (const size of product.sizes || []) {
       const vatType = normalizeBuyingVatType(size.lowest_vat_type);
+      const sizeKey = getBuyingSizeKey(size.size);
       const chosen =
         (size.sources || []).find((source) => source.compare_price === size.lowest_compare_price) ||
         (size.sources || [])[0];
 
-      const price = sellerApiNetPrice({
+      const b2bPrice = vatType === "Margin" ? null : b2bPrices.get(`${normalizeSku(product.sku)}|${sizeKey}`);
+
+      const price = b2bPrice || sellerApiNetPrice({
         gross: size.lowest_price,
         vatType,
         sourceType: chosen?.source_type,
@@ -14046,12 +14069,13 @@ async function getSellerApiCatalogRows(sellerRecordId) {
       rows.push({
         sku: product.sku,
         size: size.size,
-        size_key: getBuyingSizeKey(size.size),
+        size_key: sizeKey,
         product_name: product.product_name,
         brand: product.brand,
         image_url: product.image_url,
         price,
         taxation: sellerApiTaxation(vatType, buyerIsDutch),
+        order_view: b2bPrice ? "b2b" : "all",
         quantity: Number(size.available_qty || 1),
         delivery_time: size.fastest_delivery_time || BUYING_CONSIGNMENT_DELIVERY_TIME
       });
@@ -14060,8 +14084,8 @@ async function getSellerApiCatalogRows(sellerRecordId) {
 
   rows.sort((a, b) => a.sku.localeCompare(b.sku) || a.size_key.localeCompare(b.size_key, undefined, { numeric: true }));
 
-  cachedByRegime.set(cacheKey, rows);
-  sellerApiCatalogRows.set(built.full, cachedByRegime);
+  cachedByBuyer.set(cacheKey, rows);
+  sellerApiCatalogRows.set(built.full, cachedByBuyer);
 
   return rows;
 }
@@ -14069,12 +14093,19 @@ async function getSellerApiCatalogRows(sellerRecordId) {
 const sellerApiCatalog = {
   list: getSellerApiCatalogRows,
   place: async ({ sellerRecordId, sellerId, sku, sizeKey, reference }) => {
+    // Ordered in the same shop view the price was quoted from, so the
+    // Member WTB carries the very number the catalogue showed.
+    const quoted = (await getSellerApiCatalogRows(sellerRecordId)).find(
+      (row) => normalizeSku(row.sku) === normalizeSku(sku) && row.size_key === getBuyingSizeKey(sizeKey)
+    );
+    const inventoryType = quoted?.order_view === "b2b" ? "b2b" : "all";
+
     const result = await createBuyingRequest({
       sellerRecordId,
       sellerId,
       sku,
       size: sizeKey,
-      inventoryType: "all",
+      inventoryType,
       note: ["Created From: Seller API", reference ? `External Reference: ${reference}` : ""].filter(Boolean).join("\n")
     });
 
@@ -14083,12 +14114,14 @@ const sellerApiCatalog = {
 
     return {
       recordId: result.member_wtb_record_id,
-      price: sellerApiNetPrice({
-        gross: result.max_price,
-        vatType,
-        sourceType: result.source_type,
-        buyerVatRate
-      }),
+      price: inventoryType === "b2b"
+        ? Number(result.max_price)
+        : sellerApiNetPrice({
+          gross: result.max_price,
+          vatType,
+          sourceType: result.source_type,
+          buyerVatRate
+        }),
       taxation: sellerApiTaxation(vatType, buyerIsDutch)
     };
   }
