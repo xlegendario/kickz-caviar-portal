@@ -13985,13 +13985,29 @@ function sellerApiNetPrice({ gross, vatType, sourceType, buyerVatRate }) {
   return Math.round((amount / (1 + rate)) * 100) / 100;
 }
 
-function sellerApiTaxation(vatType) {
-  return vatType === "Margin" ? "MARGIN" : vatType;
+// What the store is invoiced under, not how we bought the pair: margin goods
+// stay MARGIN; VAT goods go out at 21% to a Dutch store and reverse-charged
+// (VAT0) to anyone abroad. The price is always net of VAT.
+function sellerApiTaxation(vatType, buyerIsDutch) {
+  if (vatType === "Margin") return "MARGIN";
+  return buyerIsDutch ? "VAT21" : "VAT0";
+}
+
+async function getSellerApiBuyer(sellerRecordId) {
+  if (!sellerRecordId) return { buyerVatRate: null, buyerIsDutch: false };
+
+  const seller = await airtable(SELLERS_TABLE).find(sellerRecordId).catch(() => null);
+  const rate = Number(seller?.get?.("Sellers VAT Rate"));
+
+  return {
+    buyerVatRate: Number.isFinite(rate) && rate > 0 ? rate : null,
+    buyerIsDutch: isDutchClientCountry(seller?.get?.("Country"))
+  };
 }
 
 async function getSellerApiCatalogRows(sellerRecordId) {
-  const [buyerVatRate, storeMargin, sources] = await Promise.all([
-    getBuyerVatRateForSeller(sellerRecordId),
+  const [{ buyerVatRate, buyerIsDutch }, storeMargin, sources] = await Promise.all([
+    getSellerApiBuyer(sellerRecordId),
     getStoreMarginForSeller(sellerRecordId),
     getBuyingMasterSources()
   ]);
@@ -14003,7 +14019,9 @@ async function getSellerApiCatalogRows(sellerRecordId) {
     storeMargin
   });
 
-  const cached = sellerApiCatalogRows.get(built.full);
+  const cacheKey = buyerIsDutch ? "nl" : "abroad";
+  const cachedByRegime = sellerApiCatalogRows.get(built.full) || new Map();
+  const cached = cachedByRegime.get(cacheKey);
 
   if (cached) return cached;
 
@@ -14033,7 +14051,7 @@ async function getSellerApiCatalogRows(sellerRecordId) {
         brand: product.brand,
         image_url: product.image_url,
         price,
-        taxation: sellerApiTaxation(vatType),
+        taxation: sellerApiTaxation(vatType, buyerIsDutch),
         quantity: Number(size.available_qty || 1),
         delivery_time: size.fastest_delivery_time || BUYING_CONSIGNMENT_DELIVERY_TIME
       });
@@ -14042,7 +14060,8 @@ async function getSellerApiCatalogRows(sellerRecordId) {
 
   rows.sort((a, b) => a.sku.localeCompare(b.sku) || a.size_key.localeCompare(b.size_key, undefined, { numeric: true }));
 
-  sellerApiCatalogRows.set(built.full, rows);
+  cachedByRegime.set(cacheKey, rows);
+  sellerApiCatalogRows.set(built.full, cachedByRegime);
 
   return rows;
 }
@@ -14060,6 +14079,7 @@ const sellerApiCatalog = {
     });
 
     const vatType = normalizeBuyingVatType(result.vat_type);
+    const { buyerVatRate, buyerIsDutch } = await getSellerApiBuyer(sellerRecordId);
 
     return {
       recordId: result.member_wtb_record_id,
@@ -14067,9 +14087,9 @@ const sellerApiCatalog = {
         gross: result.max_price,
         vatType,
         sourceType: result.source_type,
-        buyerVatRate: await getBuyerVatRateForSeller(sellerRecordId)
+        buyerVatRate
       }),
-      taxation: sellerApiTaxation(vatType)
+      taxation: sellerApiTaxation(vatType, buyerIsDutch)
     };
   }
 };
