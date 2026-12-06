@@ -1017,3 +1017,64 @@ test("a test key orders against the catalogue without buying anything", async (t
 
   assert.equal(missing.status, 409);
 });
+
+test("a store key's order becomes a store order it follows and can cancel", async (t) => {
+  const store = memoryStore();
+  const wtbs = memoryWantToBuys();
+  const shop = { merchantRecordId: "recMERCHANT", storeName: "APLUG.PL", label: "APLUG", isDutch: false };
+  const orders = [];
+
+  const catalog = {
+    ...memoryCatalog(wtbs),
+    storeFor: async () => shop,
+    placeStoreOrder: async ({ store: s, sku, sizeKey, reference }) => {
+      const existing = orders.find((o) => o.reference === reference && o.sku === sku);
+
+      if (existing) return { order: existing, repeated: true };
+      if (sku === "GONE-1") throw Object.assign(new Error("Out Of Stock"), { statusCode: 409 });
+
+      const order = { record_id: "recORD1", client_ids: [s.merchantRecordId], has_unit: false, id: "ORD-040001", reference, sku, size: sizeKey, price: 180, taxation: "MARGIN", status: "pending_confirmation", fulfillment_status: "APLUG Processing" };
+
+      orders.push(order);
+
+      return { order, repeated: false };
+    },
+    getStoreOrder: async (s, id) => orders.find((o) => o.id === id) ? catalog.publicOrder(orders.find((o) => o.id === id)) : null,
+    listStoreOrders: async () => orders.map((o) => catalog.publicOrder(o)),
+    cancelStoreOrder: async (s, id) => {
+      const order = orders.find((o) => o.id === id);
+
+      if (!order) return { notFound: true };
+
+      order.status = "cancelled";
+      order.fulfillment_status = "Cancelled";
+
+      return { order: catalog.publicOrder(order) };
+    },
+    publicOrder: ({ record_id, client_ids, has_unit, ...rest }) => ({ ...rest, currency: "EUR" })
+  };
+
+  const { app } = buildApi({ store, wtbs, catalog });
+  const key = await issueKey(store);
+  const call = await withServer(app, t);
+  const { catalogItemId } = await import("../lib/sellerApi.js");
+
+  const res = await call("POST", "/api/v1/orders", { key, body: { id: catalogItemId("DZ5485-612", "42"), reference: "#5001" } });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.json.data.order.id, "ORD-040001");
+  assert.equal(res.json.data.order.status, "pending_confirmation");
+  assert.equal(res.json.data.taxation, "MARGIN");
+  assert.equal(res.json.data.order.record_id, undefined, "no internals");
+  assert.equal(wtbs.airtable.length, 0, "no Member WTB for a store");
+
+  assert.equal((await call("GET", "/api/v1/orders/ORD-040001", { key })).json.data.order.reference, "#5001");
+  assert.equal((await call("GET", "/api/v1/orders", { key })).json.data.items.length, 1);
+  assert.equal((await call("GET", "/api/v1/orders/ORD-999999", { key })).status, 404);
+  assert.equal((await call("DELETE", "/api/v1/orders/ORD-040001", { key })).json.data.order.status, "cancelled");
+
+  const gone = await call("POST", "/api/v1/orders", { key, body: { id: catalogItemId("GONE-1", "42") } });
+
+  assert.equal(gone.status, 409);
+  assert.equal(gone.json.code, "out_of_stock");
+});

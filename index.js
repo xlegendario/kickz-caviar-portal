@@ -5022,6 +5022,7 @@ const SUPPLIER_RETRY_DAYS = Number(process.env.SUPPLIER_RETRY_DAYS || "7");
  */
 const STILL_WAITING_FOR_STOCK = new Set([
   "Pending",
+  "APLUG Processing",
   "Outsource",
   "Woovin Processing",
   "bol Processing",
@@ -14090,8 +14091,361 @@ async function getSellerApiCatalogRows(sellerRecordId) {
   return rows;
 }
 
+/*
+ * A store's order through the API is a store order, not a Member WTB.
+ *
+ * A store already buys from us through Unfulfilled Orders Log - self-billing,
+ * Collective invoices, labels and Open Payments all read that table - so an
+ * API purchase lands there too, shaped like a marketplace sale
+ * (SneakerAsk/Woovin/bol): Marketplace and Order Source say where it came
+ * from ("APLUG", "APLUG Consignment"), the price is fixed on Custom Offer, and
+ * it waits on "<store> Processing" while the consignors holding the pair are
+ * asked. A confirm runs the usual confirmConsignmentSellerOffer; nobody
+ * within a day and sellerApiStoreOrderTimeouts moves it to Outsource, where
+ * it is an ordinary order.
+ *
+ * Only for stores outside the Netherlands for now: Custom Offer is the net
+ * price, which is what a reverse-charged store pays. A Dutch store keeps the
+ * Member WTB route until its VAT21 scale has been checked end to end.
+ */
+const SELLER_API_SALE_PREFIX = "API-";
+const SELLER_API_PROCESSING_HOURS = Number(process.env.SELLER_API_PROCESSING_HOURS || 24);
+
+const SELLER_API_ORDER_FIELDS = [
+  "Order ID", "Client", "Fulfillment Status", "Shipping Status", "Tracking URL", "SKU (Soft)", "Size",
+  "Product Name", "Custom Offer", "Offer VAT Type", "Shopify Order Number", "Order Date", "Notes",
+  "Marketplace Sale ID", "Linked Inventory Unit"
+];
+
+function sellerApiFormulaText(value) {
+  return asText(value).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+async function getSellerApiStore(sellerRecordId) {
+  if (!sellerRecordId) return null;
+
+  const seller = await airtable(SELLERS_TABLE).find(sellerRecordId).catch(() => null);
+  const merchantRecordId = firstLinkedRecordId(seller?.fields?.["Merchants"]);
+
+  if (!merchantRecordId) return null;
+
+  const merchant = await airtable(MERCHANTS_TABLE).find(merchantRecordId).catch(() => null);
+  const storeName = asText(displayValue(merchant?.fields?.["Store Name"]));
+
+  if (!storeName) return null;
+
+  return {
+    merchantRecordId,
+    storeName,
+    // "APLUG.PL" reads as "APLUG": the domain is not part of the name.
+    label: storeName.replace(/\.[a-z]{2,4}$/i, "").trim() || storeName,
+    isDutch: isDutchClientCountry(seller?.get?.("Country"))
+  };
+}
+
+function sellerApiOrderTaxation(fields) {
+  const offered = asText(displayValue(fields["Offer VAT Type"]));
+
+  if (offered) return sellerApiTaxation(normalizeBuyingVatType(offered), offered === "VAT21");
+
+  const noted = /Taxation:\s*(MARGIN|VAT0|VAT21)/.exec(asText(fields["Notes"]));
+
+  return noted ? noted[1] : null;
+}
+
+function sellerApiOrderStatus(fulfillment, shipping) {
+  const status = asText(fulfillment);
+  const shipped = asText(shipping);
+
+  if (/\sProcessing$/.test(status)) return "pending_confirmation";
+  if (["Cancelled", "Store Fulfilled"].includes(status)) return "cancelled";
+  if (status === "Returned") return "returned";
+  if (["Fulfilled", "Found & Tracked"].includes(status)) return /deliver/i.test(shipped) ? "delivered" : "shipped";
+  if (["Allocated", "Found", "Awaiting Label", "Requested Label", "Ready to Ship", "Label Error"].includes(status)) return "confirmed";
+
+  return "sourcing";
+}
+
+function sellerApiOrderFromRecord(record) {
+  const f = record.fields || {};
+  const fulfillment = asText(displayValue(f["Fulfillment Status"]));
+  const shipping = asText(displayValue(f["Shipping Status"]));
+  const tracking = asText(f["Tracking URL"]);
+
+  return {
+    record_id: record.id,
+    client_ids: Array.isArray(f.Client) ? f.Client : [],
+    id: asText(f["Order ID"]) || record.id,
+    reference: asText(f["Shopify Order Number"]) || null,
+    sku: asText(f["SKU (Soft)"]),
+    size: asText(displayValue(f.Size)),
+    product_name: asText(f["Product Name"]) || null,
+    price: numberValue(f["Custom Offer"]) || null,
+    taxation: sellerApiOrderTaxation(f),
+    status: sellerApiOrderStatus(fulfillment, shipping),
+    fulfillment_status: fulfillment || null,
+    shipping_status: shipping || null,
+    tracking_url: /^https?:\/\//i.test(tracking) ? tracking : null,
+    has_unit: Boolean(firstLinkedRecordId(f["Linked Inventory Unit"])),
+    created_at: asText(f["Order Date"]) || null
+  };
+}
+
+async function findSellerApiOrders(formula, maxRecords = 100) {
+  return airtable(ORDERS_TABLE)
+    .select({
+      fields: SELLER_API_ORDER_FIELDS,
+      filterByFormula: `AND(LEFT({Marketplace Sale ID} & '', ${SELLER_API_SALE_PREFIX.length}) = '${SELLER_API_SALE_PREFIX}', ${formula})`,
+      sort: [{ field: "Order Date", direction: "desc" }],
+      maxRecords
+    })
+    .all();
+}
+
+async function getSellerApiStoreOrder(store, orderId) {
+  const id = asText(orderId);
+
+  if (!/^ORD-\d+$/i.test(id)) return null;
+
+  const [record] = await findSellerApiOrders(`{Order ID} = '${sellerApiFormulaText(id.toUpperCase())}'`, 1);
+  const order = record ? sellerApiOrderFromRecord(record) : null;
+
+  return order && order.client_ids.includes(store.merchantRecordId) ? order : null;
+}
+
+// Everyone holding the pair in the tax class that was quoted, cheapest first.
+// A VAT quote is never filled with a margin pair or the other way round: the
+// store was promised a taxation and books on it.
+function sellerApiHolderRequests({ sources, sku, sizeKey, taxation, buyerSellerRecordId }) {
+  const wantsMargin = taxation === "MARGIN";
+
+  const holders = (sources || [])
+    .filter((source) =>
+      source.source_type === "consignment" &&
+      normalizeSku(source.sku) === normalizeSku(sku) &&
+      getBuyingSizeKey(source.size) === sizeKey &&
+      Number(source.quantity || 0) > 0 &&
+      Number(source.seller_price) > 0 &&
+      asText(source.seller_record_id) &&
+      asText(source.seller_record_id) !== asText(buyerSellerRecordId) &&
+      (normalizeBuyingVatType(source.vat_type) === "Margin") === wantsMargin
+    )
+    .map((source) => ({
+      source,
+      vatType: normalizeBuyingVatType(source.vat_type),
+      normalized: getConsignmentComparePrice(Number(source.seller_price), normalizeBuyingVatType(source.vat_type))
+    }))
+    .sort((a, b) => a.normalized - b.normalized);
+
+  if (!holders.length) return { budget: null, requests: [], soldFrom: "" };
+
+  // The quote was built on the cheapest of them, so that is what we can pay.
+  // Anyone dearer is offered that same amount in his own VAT scale.
+  const budget = holders[0].normalized;
+
+  const requests = holders.map(({ source, vatType, normalized }) => {
+    const withinBudget = normalized - budget <= 0.01;
+    const askAmount = withinBudget
+      ? Number(source.seller_price)
+      : Math.floor(budget / (vatType === "VAT0" ? 1.21 : 1) + 0.01);
+
+    return {
+      seller_record_id: source.seller_record_id,
+      inventory_id: source.source_id,
+      ask_amount: askAmount,
+      own_ask: Number(source.seller_price),
+      normalized,
+      vat_type: vatType,
+      product_name: source.product_name,
+      sku: source.sku,
+      size: source.size,
+      brand: source.brand
+    };
+  });
+
+  const cheapest = holders[0].source;
+
+  return {
+    budget: Math.round(budget * 100) / 100,
+    requests,
+    soldFrom: `${cheapest.seller_id} (asks EUR ${Number(cheapest.seller_price).toFixed(2)})`
+  };
+}
+
+// Two writes, apart: entering the engine's view arrives as a create, and the
+// automations that act on Outsource listen for a change (see sendToOutsource
+// in the marketplace services).
+async function sendSellerApiOrderToOutsource(orderRecordId) {
+  await airtable(ORDERS_TABLE).update(orderRecordId, { "Automation Engine Enabled": true });
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  await airtable(ORDERS_TABLE).update(orderRecordId, { "Fulfillment Status": "Outsource" });
+}
+
+async function placeSellerApiStoreOrder({ store, sellerRecordId, sku, sizeKey, reference }) {
+  const cleanSku = normalizeSku(sku);
+
+  if (reference) {
+    const [existing] = await findSellerApiOrders(
+      `{Shopify Order Number} & '' = '${sellerApiFormulaText(reference)}', ` +
+        `UPPER({SKU (Soft)} & '') = '${sellerApiFormulaText(cleanSku)}', ` +
+        `{Fulfillment Status} != 'Cancelled'`,
+      20
+    ).then((records) =>
+      records
+        .map(sellerApiOrderFromRecord)
+        .filter((order) => order.client_ids.includes(store.merchantRecordId) && getBuyingSizeKey(order.size) === sizeKey)
+    );
+
+    if (existing) return { order: existing, repeated: true };
+  }
+
+  const quoted = (await getSellerApiCatalogRows(sellerRecordId)).find(
+    (row) => normalizeSku(row.sku) === cleanSku && row.size_key === sizeKey
+  );
+
+  if (!quoted) throw buyingRequestError(409, "Out Of Stock");
+
+  const liveSources = await getLiveBuyingSources({ force: true });
+  const { budget, requests, soldFrom } = sellerApiHolderRequests({
+    sources: liveSources,
+    sku: cleanSku,
+    sizeKey,
+    taxation: quoted.taxation,
+    buyerSellerRecordId: sellerRecordId
+  });
+
+  const stillOurs = (liveSources || []).some(
+    (source) =>
+      normalizeSku(source.sku) === cleanSku &&
+      getBuyingSizeKey(source.size) === sizeKey &&
+      Number(source.quantity || 0) > 0
+  );
+
+  if (!stillOurs) throw buyingRequestError(409, "Out Of Stock");
+
+  const fields = {
+    Client: [store.merchantRecordId],
+    "Order Source": `${store.label} Consignment`,
+    "Fulfillment Status": `${store.label} Processing`,
+    "Order Date": new Date().toISOString(),
+    Quantity: 1,
+    "Selling Price": quoted.price,
+    "Custom Offer": quoted.price,
+    "SKU (Soft)": cleanSku,
+    Size: quoted.size,
+    "Product Name": quoted.product_name || cleanSku,
+    "Shopify Product Name": quoted.product_name || cleanSku,
+    "Match Risk Level": "Low",
+    "Shopify Order Number": reference || "",
+    Marketplace: store.label,
+    "Marketplace Sale ID": `${SELLER_API_SALE_PREFIX}${reference || crypto.randomUUID()}`,
+    Notes: [
+      "Created From: Seller API",
+      reference ? `Reference: ${reference}` : "",
+      `Taxation: ${quoted.taxation}`,
+      soldFrom ? `Sold From: ${soldFrom}` : ""
+    ].filter(Boolean).join("\n")
+  };
+
+  if (budget) fields["Marketplace Buying Budget"] = budget;
+  if (quoted.image_url) fields.Picture = [{ url: quoted.image_url }];
+
+  // typecast: the store's own Marketplace / Order Source / Processing choices
+  // are created the first time they are used.
+  const created = await airtable(ORDERS_TABLE).create(fields, { typecast: true });
+
+  if (requests.length) {
+    try {
+      const asked = await askOrderConsignors(created.id, requests);
+
+      console.log(
+        `[seller-api] ${store.label} order ${asked.order_id}: asked ${asked.sent.length} consignor(s)` +
+          (asked.failed.length ? `, ${asked.failed.length} failed` : "")
+      );
+
+      if (!asked.sent.length) await sendSellerApiOrderToOutsource(created.id);
+    } catch (err) {
+      console.error(`[seller-api] asking consignors for ${created.id} failed; to Outsource:`, err.message);
+      await sendSellerApiOrderToOutsource(created.id).catch(() => null);
+    }
+  } else {
+    // Our own pair, or nobody in the quoted tax class: the normal flow finds it.
+    await sendSellerApiOrderToOutsource(created.id);
+  }
+
+  const record = await airtable(ORDERS_TABLE).find(created.id);
+
+  return { order: sellerApiOrderFromRecord(record), repeated: false };
+}
+
+async function cancelSellerApiStoreOrder(store, orderId) {
+  const order = await getSellerApiStoreOrder(store, orderId);
+
+  if (!order) return { notFound: true };
+  if (order.status === "cancelled") return { order, alreadyCancelled: true };
+
+  if (!["pending_confirmation", "sourcing"].includes(order.status) || order.has_unit) {
+    return { order, refused: true };
+  }
+
+  const record = await airtable(ORDERS_TABLE).update(order.record_id, { "Fulfillment Status": "Cancelled" });
+
+  return { order: sellerApiOrderFromRecord(record) };
+}
+
+/*
+ * The marketplace services move a sale nobody confirmed to Outsource after a
+ * day (marketplaceTimeout in sneakerask-consignment); these orders have no
+ * such service behind them, so this does it. The consignor requests stay
+ * open, exactly as there.
+ */
+async function sellerApiStoreOrderTimeouts() {
+  const records = await findSellerApiOrders(
+    `RIGHT({Fulfillment Status} & '', 10) = 'Processing', ` +
+      `DATETIME_DIFF(NOW(), {Order Date}, 'hours') >= ${SELLER_API_PROCESSING_HOURS}`,
+    50
+  ).catch((err) => {
+    console.error("[seller-api] timeout sweep could not read orders:", err.message);
+    return [];
+  });
+
+  for (const record of records) {
+    if (firstLinkedRecordId(record.fields?.["Linked Inventory Unit"])) continue;
+
+    await sendSellerApiOrderToOutsource(record.id)
+      .then(() => console.log(`[seller-api] ${record.fields?.["Order ID"] || record.id}: no confirmation in ${SELLER_API_PROCESSING_HOURS}h, to Outsource.`))
+      .catch((err) => console.error(`[seller-api] timeout for ${record.id} failed:`, err.message));
+  }
+}
+
+function publicSellerApiOrder(order) {
+  if (!order) return null;
+
+  const { record_id, client_ids, has_unit, ...visible } = order;
+
+  return { ...visible, currency: "EUR" };
+}
+
 const sellerApiCatalog = {
   list: getSellerApiCatalogRows,
+  storeFor: async (sellerRecordId) => {
+    const store = await getSellerApiStore(sellerRecordId);
+
+    return store && !store.isDutch ? store : null;
+  },
+  placeStoreOrder: placeSellerApiStoreOrder,
+  getStoreOrder: async (store, orderId) => publicSellerApiOrder(await getSellerApiStoreOrder(store, orderId)),
+  listStoreOrders: async (store) =>
+    (await findSellerApiOrders(`FIND('${sellerApiFormulaText(store.storeName)}', ARRAYJOIN({Store Name}))`, 100))
+      .map(sellerApiOrderFromRecord)
+      .filter((order) => order.client_ids.includes(store.merchantRecordId))
+      .map(publicSellerApiOrder),
+  cancelStoreOrder: async (store, orderId) => {
+    const out = await cancelSellerApiStoreOrder(store, orderId);
+
+    return { ...out, order: publicSellerApiOrder(out.order) };
+  },
+  publicOrder: publicSellerApiOrder,
   place: async ({ sellerRecordId, sellerId, sku, sizeKey, reference }) => {
     // Ordered in the same shop view the price was quoted from, so the
     // Member WTB carries the very number the catalogue showed.
@@ -14896,6 +15250,192 @@ app.post("/api/member-wtb/send-label-to-discord", async (req, res) => {
 });
 
 /*
+ * The sending half of a marketplace sale: one Seller Offer per request and a
+ * confirmation on Discord, own and partner stock confirming themselves.
+ * Shared by /api/sneakerask/ask-consignors (the marketplace services) and the
+ * Seller API's store orders, so the two cannot drift apart.
+ */
+async function askOrderConsignors(orderRecordId, requests) {
+  const orderRecord = await airtable(ORDERS_TABLE).find(orderRecordId);
+  const of = orderRecord.fields || {};
+  const orderId = asText(of["Order ID"]) || orderRecordId;
+
+  const sent = [];
+  const failed = [];
+
+  /*
+    A partner pair that the sale covers is bought from our own shelf.
+
+    Its partner price is what we pay, whatever it sells for, so it is the
+    cheapest source we have even when its ask (partner price plus markup)
+    is not. It confirms itself and nobody else is asked; if that fails,
+    everyone is asked the usual way. See autoConfirmPartnerOffer.
+  */
+  let partnerRequest = null;
+
+  /*
+    Our own dump stock is on our shelf as well, and goes first: the point
+    of putting a pair on sale is that it leaves. It confirms itself like a
+    partner pair. It is never asked on Discord, not even in the fallback,
+    because that would put the question to SE-00001.
+  */
+  const ownStockRequests = new Set();
+
+  for (const request of requests) {
+    if (await ownStockInventoryRow(request?.inventory_id).catch(() => null)) {
+      ownStockRequests.add(request);
+    }
+  }
+
+  partnerRequest = [...ownStockRequests][0] || null;
+
+  for (const request of partnerRequest ? [] : requests) {
+    const payout = await partnerPayoutForInventory(request?.inventory_id).catch(() => null);
+
+    if (payout && numberValue(request?.ask_amount) >= payout) {
+      partnerRequest = request;
+      break;
+    }
+  }
+
+  const askOne = async (request, { skipMessage = false, existingOfferId = null } = {}) => {
+    const sellerRecordId = asText(request?.seller_record_id);
+    const inventoryId = asText(request?.inventory_id);
+    const askAmount = numberValue(request?.ask_amount);
+    const vatType = asText(request?.vat_type);
+    const ownAsk = numberValue(request?.own_ask) || askAmount;
+
+    if (!sellerRecordId || !inventoryId || !(askAmount > 0) || !vatType) {
+      failed.push({ inventory_id: inventoryId, reason: "incomplete request" });
+      return;
+    }
+
+    try {
+      const sellerRecord = await airtable(SELLERS_TABLE).find(sellerRecordId);
+      const sf = sellerRecord.fields || {};
+
+      /*
+        "Seller Offer" is the amount he gets paid.
+
+        confirmConsignmentSellerOffer reads this field into the Inventory
+        Unit's Purchase Price, so it has to be the same number his embed
+        shows him. That is why askAmount feeds both and nothing recomputes
+        it in between.
+      */
+      const createdOffer = existingOfferId
+        ? { id: existingOfferId }
+        : await airtable(SELLER_OFFERS_TABLE).create({
+            "Seller ID": [sellerRecordId],
+            "Linked Orders": [orderRecordId],
+            "Seller Offer": askAmount,
+            "Offer VAT Type": vatType,
+            "Offer Cost (Normalized)": numberValue(request?.normalized) || askAmount,
+            "Offer Date": new Date().toISOString(),
+            "Consignment Inventory ID": inventoryId
+          });
+
+      if (skipMessage) {
+        sent.push({
+          seller_offer_record_id: createdOffer.id,
+          seller_id: asText(sf["Seller ID"]),
+          inventory_id: inventoryId,
+          ask_amount: askAmount,
+          channel_id: null,
+          delivery: "partner-auto-confirm"
+        });
+
+        return createdOffer.id;
+      }
+
+      const discordResult = await sendConsignmentOfferDiscordMessage({
+        inventoryId: asText(request?.inventory_id),
+        forceConfirmation: true,
+        seller: {
+          seller_record_id: sellerRecordId,
+          seller_id: asText(sf["Seller ID"]),
+          discord_id: asText(sf["Discord ID"]),
+          consignment_offer_channel_id: asText(sf["Consignment Offer Channel ID"]),
+          consignment_confirmation_channel_id: asText(sf["Consignment Confirmation Channel ID"])
+        },
+        offer: {
+          id: createdOffer.id,
+          order_record_id: orderRecordId,
+          order_id: orderId,
+          source_type: "order",
+          seller_record_id: sellerRecordId,
+          seller_id: asText(sf["Seller ID"]),
+          product_name: asText(request?.product_name) || asText(of["Product Name"]),
+          sku: asText(request?.sku) || asText(of["SKU"]),
+          size: asText(request?.size) || asText(of["Size"]),
+          brand: asText(request?.brand) || asText(of["Brand"]),
+          vat_type: vatType,
+
+          // What he asked versus what we are asking him for. On a
+          // confirmation these are the same number; on an over-budget
+          // consignor they are not, and he should see both.
+          seller_price: ownAsk,
+          offer_price: askAmount
+        },
+        calculatedOfferPrice: askAmount,
+        sellerOfferRecordId: createdOffer.id
+      });
+
+      await rememberConsignmentConfirmMessage(createdOffer.id, discordResult);
+
+      sent.push({
+        seller_offer_record_id: createdOffer.id,
+        seller_id: asText(sf["Seller ID"]),
+        inventory_id: inventoryId,
+        ask_amount: askAmount,
+        channel_id: discordResult?.channelId || null,
+        delivery: discordResult?.deliveryType || null
+      });
+
+      console.log(
+        `📩 SneakerAsk consignor request for ${orderId}: ` +
+          `${moneySmartValue(askAmount)} ${vatType} to ${asText(sf["Seller ID"])} ` +
+          `(inventory ${inventoryId}) → Seller Offer ${createdOffer.id}`
+      );
+
+      return createdOffer.id;
+    } catch (err) {
+      console.error(
+        `Failed to ask consignor ${sellerRecordId} for ${orderId}:`,
+        err.message
+      );
+
+      failed.push({ inventory_id: inventoryId, reason: err.message });
+    }
+  };
+
+  const partnerOfferId = partnerRequest
+    ? await askOne(partnerRequest, { skipMessage: true })
+    : null;
+
+  if (partnerOfferId) {
+    autoConfirmPartnerOffer({
+      sellerOfferRecordId: partnerOfferId,
+      context: `marketplace ${orderId}`,
+      fallback: async () => {
+        if (!ownStockRequests.has(partnerRequest)) {
+          await askOne(partnerRequest, { existingOfferId: partnerOfferId });
+        }
+
+        for (const request of requests) {
+          if (request !== partnerRequest && !ownStockRequests.has(request)) await askOne(request);
+        }
+      }
+    });
+  } else {
+    for (const request of requests) {
+      if (!ownStockRequests.has(request)) await askOne(request);
+    }
+  }
+
+  return { order_id: orderId, sent, failed };
+}
+
+/*
  * A pair sold on SneakerAsk: ask everyone who holds it.
  *
  * The sneakerask-consignment service decides WHO is asked and for HOW MUCH -
@@ -14931,181 +15471,7 @@ app.post("/api/sneakerask/ask-consignors", async (req, res) => {
   }
 
   try {
-    const orderRecord = await airtable(ORDERS_TABLE).find(orderRecordId);
-    const of = orderRecord.fields || {};
-    const orderId = asText(of["Order ID"]) || orderRecordId;
-
-    const sent = [];
-    const failed = [];
-
-    /*
-      A partner pair that the sale covers is bought from our own shelf.
-
-      Its partner price is what we pay, whatever it sells for, so it is the
-      cheapest source we have even when its ask (partner price plus markup)
-      is not. It confirms itself and nobody else is asked; if that fails,
-      everyone is asked the usual way. See autoConfirmPartnerOffer.
-    */
-    let partnerRequest = null;
-
-    /*
-      Our own dump stock is on our shelf as well, and goes first: the point
-      of putting a pair on sale is that it leaves. It confirms itself like a
-      partner pair. It is never asked on Discord, not even in the fallback,
-      because that would put the question to SE-00001.
-    */
-    const ownStockRequests = new Set();
-
-    for (const request of requests) {
-      if (await ownStockInventoryRow(request?.inventory_id).catch(() => null)) {
-        ownStockRequests.add(request);
-      }
-    }
-
-    partnerRequest = [...ownStockRequests][0] || null;
-
-    for (const request of partnerRequest ? [] : requests) {
-      const payout = await partnerPayoutForInventory(request?.inventory_id).catch(() => null);
-
-      if (payout && numberValue(request?.ask_amount) >= payout) {
-        partnerRequest = request;
-        break;
-      }
-    }
-
-    const askOne = async (request, { skipMessage = false, existingOfferId = null } = {}) => {
-      const sellerRecordId = asText(request?.seller_record_id);
-      const inventoryId = asText(request?.inventory_id);
-      const askAmount = numberValue(request?.ask_amount);
-      const vatType = asText(request?.vat_type);
-      const ownAsk = numberValue(request?.own_ask) || askAmount;
-
-      if (!sellerRecordId || !inventoryId || !(askAmount > 0) || !vatType) {
-        failed.push({ inventory_id: inventoryId, reason: "incomplete request" });
-        return;
-      }
-
-      try {
-        const sellerRecord = await airtable(SELLERS_TABLE).find(sellerRecordId);
-        const sf = sellerRecord.fields || {};
-
-        /*
-          "Seller Offer" is the amount he gets paid.
-
-          confirmConsignmentSellerOffer reads this field into the Inventory
-          Unit's Purchase Price, so it has to be the same number his embed
-          shows him. That is why askAmount feeds both and nothing recomputes
-          it in between.
-        */
-        const createdOffer = existingOfferId
-          ? { id: existingOfferId }
-          : await airtable(SELLER_OFFERS_TABLE).create({
-              "Seller ID": [sellerRecordId],
-              "Linked Orders": [orderRecordId],
-              "Seller Offer": askAmount,
-              "Offer VAT Type": vatType,
-              "Offer Cost (Normalized)": numberValue(request?.normalized) || askAmount,
-              "Offer Date": new Date().toISOString(),
-              "Consignment Inventory ID": inventoryId
-            });
-
-        if (skipMessage) {
-          sent.push({
-            seller_offer_record_id: createdOffer.id,
-            seller_id: asText(sf["Seller ID"]),
-            inventory_id: inventoryId,
-            ask_amount: askAmount,
-            channel_id: null,
-            delivery: "partner-auto-confirm"
-          });
-
-          return createdOffer.id;
-        }
-
-        const discordResult = await sendConsignmentOfferDiscordMessage({
-          inventoryId: asText(request?.inventory_id),
-          forceConfirmation: true,
-          seller: {
-            seller_record_id: sellerRecordId,
-            seller_id: asText(sf["Seller ID"]),
-            discord_id: asText(sf["Discord ID"]),
-            consignment_offer_channel_id: asText(sf["Consignment Offer Channel ID"]),
-            consignment_confirmation_channel_id: asText(sf["Consignment Confirmation Channel ID"])
-          },
-          offer: {
-            id: createdOffer.id,
-            order_record_id: orderRecordId,
-            order_id: orderId,
-            source_type: "order",
-            seller_record_id: sellerRecordId,
-            seller_id: asText(sf["Seller ID"]),
-            product_name: asText(request?.product_name) || asText(of["Product Name"]),
-            sku: asText(request?.sku) || asText(of["SKU"]),
-            size: asText(request?.size) || asText(of["Size"]),
-            brand: asText(request?.brand) || asText(of["Brand"]),
-            vat_type: vatType,
-
-            // What he asked versus what we are asking him for. On a
-            // confirmation these are the same number; on an over-budget
-            // consignor they are not, and he should see both.
-            seller_price: ownAsk,
-            offer_price: askAmount
-          },
-          calculatedOfferPrice: askAmount,
-          sellerOfferRecordId: createdOffer.id
-        });
-
-        await rememberConsignmentConfirmMessage(createdOffer.id, discordResult);
-
-        sent.push({
-          seller_offer_record_id: createdOffer.id,
-          seller_id: asText(sf["Seller ID"]),
-          inventory_id: inventoryId,
-          ask_amount: askAmount,
-          channel_id: discordResult?.channelId || null,
-          delivery: discordResult?.deliveryType || null
-        });
-
-        console.log(
-          `📩 SneakerAsk consignor request for ${orderId}: ` +
-            `${moneySmartValue(askAmount)} ${vatType} to ${asText(sf["Seller ID"])} ` +
-            `(inventory ${inventoryId}) → Seller Offer ${createdOffer.id}`
-        );
-
-        return createdOffer.id;
-      } catch (err) {
-        console.error(
-          `Failed to ask consignor ${sellerRecordId} for ${orderId}:`,
-          err.message
-        );
-
-        failed.push({ inventory_id: inventoryId, reason: err.message });
-      }
-    };
-
-    const partnerOfferId = partnerRequest
-      ? await askOne(partnerRequest, { skipMessage: true })
-      : null;
-
-    if (partnerOfferId) {
-      autoConfirmPartnerOffer({
-        sellerOfferRecordId: partnerOfferId,
-        context: `marketplace ${orderId}`,
-        fallback: async () => {
-          if (!ownStockRequests.has(partnerRequest)) {
-            await askOne(partnerRequest, { existingOfferId: partnerOfferId });
-          }
-
-          for (const request of requests) {
-            if (request !== partnerRequest && !ownStockRequests.has(request)) await askOne(request);
-          }
-        }
-      });
-    } else {
-      for (const request of requests) {
-        if (!ownStockRequests.has(request)) await askOne(request);
-      }
-    }
+    const { order_id: orderId, sent, failed } = await askOrderConsignors(orderRecordId, requests);
 
     return res.json({ ok: true, order_id: orderId, sent, failed });
   } catch (err) {
@@ -51036,6 +51402,15 @@ app.listen(PORT, () => {
   } else {
     console.log("[seller-api] webhook deliveries off - SELLER_API_WEBHOOKS=false");
   }
+
+  // Store orders placed through the API that nobody confirmed within a day.
+  cron.schedule("*/15 * * * *", () => {
+    sellerApiStoreOrderTimeouts().catch((err) =>
+      console.error("[seller-api] store order timeouts failed:", err.message)
+    );
+  }, {
+    timezone: process.env.TZ || "Europe/Amsterdam"
+  });
 
   if (ENRICH_ENABLED) {
     console.log(
