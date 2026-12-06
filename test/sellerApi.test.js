@@ -1073,6 +1073,15 @@ test("a store key's order becomes a store order it follows and can cancel", asyn
   assert.equal((await call("GET", "/api/v1/orders/ORD-999999", { key })).status, 404);
   assert.equal((await call("DELETE", "/api/v1/orders/ORD-040001", { key })).json.data.order.status, "cancelled");
 
+  const testKey = await issueKey(store, { mode: "test" });
+  const dry = await call("POST", "/api/v1/orders", { key: testKey, body: { id: catalogItemId("DD1503-101", "42.5"), reference: "#T1" } });
+
+  assert.equal(dry.status, 200);
+  assert.match(dry.json.data.order.id, /^ORD-TEST-/, "a store's test key answers in the order shape");
+  assert.equal(dry.json.data.taxation, "VAT0");
+  assert.equal(orders.length, 1, "nothing placed");
+  assert.equal((await call("GET", "/api/v1/orders", { key: testKey })).json.data.items.length, 0);
+
   const gone = await call("POST", "/api/v1/orders", { key, body: { id: catalogItemId("GONE-1", "42") } });
 
   assert.equal(gone.status, 409);
