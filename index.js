@@ -13961,6 +13961,119 @@ if (!SESSION_SECRET) {
  * inside the router. Mounted after them, every call would first be logged as
  * an anonymous request and then judged by rules written for somebody else.
  */
+/*
+ * The Lojiq shop as the API serves it (GET /api/v1/catalog, POST /orders).
+ *
+ * The same catalogue, the same cache and the same price a store sees in its
+ * shop, flattened to one row per SKU and size. One difference, asked for by
+ * the partners who pull it: the price is net. A VAT type is shown here as the
+ * shop's VAT-inclusive price taken back to net at the rate that was added;
+ * margin goods carry no VAT and stand as they are. `taxation` says which.
+ */
+const sellerApiCatalogRows = new WeakMap();
+
+function sellerApiNetPrice({ gross, vatType, sourceType, buyerVatRate }) {
+  const amount = Number(gross);
+
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  if (vatType === "Margin") return amount;
+
+  // KC-owned VAT stock is grossed up at a flat 21% in getBuyingDisplayPrice,
+  // consignment at the buyer's own rate; undone the same way.
+  const rate = sourceType === "consignment" && Number(buyerVatRate) > 0 ? Number(buyerVatRate) : 0.21;
+
+  return Math.round((amount / (1 + rate)) * 100) / 100;
+}
+
+function sellerApiTaxation(vatType) {
+  return vatType === "Margin" ? "MARGIN" : vatType;
+}
+
+async function getSellerApiCatalogRows(sellerRecordId) {
+  const [buyerVatRate, storeMargin, sources] = await Promise.all([
+    getBuyerVatRateForSeller(sellerRecordId),
+    getStoreMarginForSeller(sellerRecordId),
+    getBuyingMasterSources()
+  ]);
+
+  const built = getBuyingProductsCached(sources, {
+    viewerSellerRecordId: sellerRecordId,
+    inventoryType: "all",
+    buyerVatRate,
+    storeMargin
+  });
+
+  const cached = sellerApiCatalogRows.get(built.full);
+
+  if (cached) return cached;
+
+  const rows = [];
+
+  for (const product of built.full) {
+    for (const size of product.sizes || []) {
+      const vatType = normalizeBuyingVatType(size.lowest_vat_type);
+      const chosen =
+        (size.sources || []).find((source) => source.compare_price === size.lowest_compare_price) ||
+        (size.sources || [])[0];
+
+      const price = sellerApiNetPrice({
+        gross: size.lowest_price,
+        vatType,
+        sourceType: chosen?.source_type,
+        buyerVatRate
+      });
+
+      if (!price || !product.sku || !size.size) continue;
+
+      rows.push({
+        sku: product.sku,
+        size: size.size,
+        size_key: getBuyingSizeKey(size.size),
+        product_name: product.product_name,
+        brand: product.brand,
+        image_url: product.image_url,
+        price,
+        taxation: sellerApiTaxation(vatType),
+        quantity: Number(size.available_qty || 1),
+        delivery_time: size.fastest_delivery_time || BUYING_CONSIGNMENT_DELIVERY_TIME
+      });
+    }
+  }
+
+  rows.sort((a, b) => a.sku.localeCompare(b.sku) || a.size_key.localeCompare(b.size_key, undefined, { numeric: true }));
+
+  sellerApiCatalogRows.set(built.full, rows);
+
+  return rows;
+}
+
+const sellerApiCatalog = {
+  list: getSellerApiCatalogRows,
+  place: async ({ sellerRecordId, sellerId, sku, sizeKey, reference }) => {
+    const result = await createBuyingRequest({
+      sellerRecordId,
+      sellerId,
+      sku,
+      size: sizeKey,
+      inventoryType: "all",
+      note: ["Created From: Seller API", reference ? `External Reference: ${reference}` : ""].filter(Boolean).join("\n")
+    });
+
+    const vatType = normalizeBuyingVatType(result.vat_type);
+
+    return {
+      recordId: result.member_wtb_record_id,
+      price: sellerApiNetPrice({
+        gross: result.max_price,
+        vatType,
+        sourceType: result.source_type,
+        buyerVatRate: await getBuyerVatRateForSeller(sellerRecordId)
+      }),
+      taxation: sellerApiTaxation(vatType)
+    };
+  }
+};
+
 const sellerApiStore = createSupabaseApiStore(supabase);
 const sellerApiSalesStore = createSupabaseSalesStore(supabase);
 const sellerApiWebhookStore = createSupabaseWebhookStore(supabase);
@@ -14007,6 +14120,7 @@ app.use(
 
       return result.member_wtb_record_id;
     },
+    catalog: sellerApiCatalog,
     b2bRefusal: b2bBuyingTypeRefusal,
     consignorRefusal,
     salesStore: sellerApiSalesStore,
@@ -49681,23 +49795,43 @@ app.post(
   }
 );
 
-app.post("/api/buying/requests", async (req, res) => {
-  try {
-    const sellerRecordId = asText(req.body?.seller_record_id);
-    const sellerId = asText(req.body?.seller_id);
-    const sku = normalizeSku(req.body?.sku);
-    const size = getBuyingSizeKey(req.body?.size);
-    const inventoryType = normalizeBuyingInventoryType(req.body?.inventory_type);
+/*
+ * Buy Now: one pair at the price the shop shows this buyer, as a Member WTB.
+ *
+ * The Lojiq store shop's Buy button and the API's POST /orders both come
+ * through here, so a pair bought by API is priced, recorded and sent to its
+ * seller exactly like one bought by hand. Errors the caller can fix carry a
+ * statusCode; 409 means the pair is gone.
+ */
+function buyingRequestError(statusCode, message) {
+  const err = new Error(message);
+
+  err.statusCode = statusCode;
+
+  return err;
+}
+
+async function createBuyingRequest({
+  sellerRecordId: rawSellerRecordId,
+  sellerId: rawSellerId,
+  sku: rawSku,
+  size: rawSize,
+  inventoryType: rawInventoryType,
+  note = ""
+}) {
+    const sellerRecordId = asText(rawSellerRecordId);
+    const sellerId = asText(rawSellerId);
+    const sku = normalizeSku(rawSku);
+    const size = getBuyingSizeKey(rawSize);
+    const inventoryType = normalizeBuyingInventoryType(rawInventoryType);
     const b2bRefusal = await b2bBuyingTypeRefusal(inventoryType, sellerRecordId);
 
     if (b2bRefusal) {
-      return res.status(400).json({ error: b2bRefusal });
+      throw buyingRequestError(400, b2bRefusal);
     }
 
     if (!sellerRecordId || !sellerId || !sku || !size) {
-      return res.status(400).json({
-        error: "Missing buyer, SKU or size"
-      });
+      throw buyingRequestError(400, "Missing buyer, SKU or size");
     }
 
     const liveSources = await getLiveBuyingSources({ force: true });
@@ -49722,9 +49856,7 @@ app.post("/api/buying/requests", async (req, res) => {
     });
 
     if (!selectedSource) {
-      return res.status(409).json({
-        error: "Out Of Stock"
-      });
+      throw buyingRequestError(409, "Out Of Stock");
     }
 
     const maxPrice = Number(selectedSource.display_price || 0);
@@ -49743,7 +49875,8 @@ app.post("/api/buying/requests", async (req, res) => {
       `Selected Source ID: ${selectedSource.source_id}`,
       `Selected Seller: ${selectedSource.seller_id || "KC"}`,
       `Matching Sources: ${matchingSources.length}`,
-      `Buy Now Price: ${buyingMoneyValue(maxPrice)}`
+      `Buy Now Price: ${buyingMoneyValue(maxPrice)}`,
+      ...(asText(note) ? ["", asText(note)] : [])
     ].join("\n");
 
     const buyMarginSnapshot = await getStoreOfferMarginSnapshot({
@@ -49845,9 +49978,11 @@ app.post("/api/buying/requests", async (req, res) => {
       }
     }
     
-    res.json({
+    return {
       success: true,
       member_wtb_record_id: created.id,
+      vat_type: selectedSource.vat_type,
+      source_type: selectedSource.source_type,
       purchase_status: purchaseStatus,
       max_price: maxPrice,
       max_price_display: buyingMoneyValue(maxPrice),
@@ -49859,8 +49994,25 @@ app.post("/api/buying/requests", async (req, res) => {
       auto_offer: autoOffer,
       consignment_requests_sent: !!consignmentRequests?.ok,
       consignment_requests: consignmentRequests
+    };
+}
+
+app.post("/api/buying/requests", async (req, res) => {
+  try {
+    const result = await createBuyingRequest({
+      sellerRecordId: req.body?.seller_record_id,
+      sellerId: req.body?.seller_id,
+      sku: req.body?.sku,
+      size: req.body?.size,
+      inventoryType: req.body?.inventory_type
     });
+
+    res.json(result);
   } catch (err) {
+    if (err?.statusCode && err.statusCode < 500) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+
     console.error("Failed to create buying request:", err);
 
     res.status(500).json({

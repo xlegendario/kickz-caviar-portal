@@ -191,7 +191,7 @@ function memoryWantToBuys() {
   return { airtable, rows, reader, addRecord, stores: { live: snapshotStore("live"), test: snapshotStore("test") } };
 }
 
-function buildApi({ store, catalogue = {}, vat = {}, rateLimit, wtbs = memoryWantToBuys(), createLiveWantToBuy, b2bRefusal, consignorRefusal } = {}) {
+function buildApi({ store, catalogue = {}, vat = {}, rateLimit, wtbs = memoryWantToBuys(), createLiveWantToBuy, b2bRefusal, consignorRefusal, catalog } = {}) {
   const refreshed = [];
 
   // Stands in for the portal's consignment upsert, writing the live table.
@@ -260,6 +260,7 @@ function buildApi({ store, catalogue = {}, vat = {}, rateLimit, wtbs = memoryWan
           }).id),
       b2bRefusal,
       consignorRefusal,
+      catalog,
       rateLimit,
       logger: { error() {} },
       awaitStockRefresh: true
@@ -876,4 +877,143 @@ test("a seller who is not a consignor cannot list stock, but can still read and 
   assert.equal(restock.status, 403, "no restocking either");
   assert.equal((await call("PATCH", "/api/v1/inventory/5b7f6c1e-0d2a-4c3b-9e8f-7a6b5c4d3e2f", { key: live, body: { quantity: 0 } })).status, 200, "emptying stays allowed");
   assert.equal((await call("DELETE", "/api/v1/inventory", { key: live, body: { id: "5b7f6c1e-0d2a-4c3b-9e8f-7a6b5c4d3e2f" } })).json.data.deleted_count, 1);
+});
+
+/* ---------------- buying from our stock ---------------- */
+
+const STOCK = [
+  { sku: "DZ5485-612", size: "42", size_key: "42", product_name: "Jordan 1 Lost and Found", brand: "Jordan", image_url: "https://img/x.png", price: 180, taxation: "MARGIN", quantity: 2, delivery_time: "1-2 business days" },
+  { sku: "DD1503-101", size: "42.5", size_key: "42.5", product_name: "Dunk Low Panda", brand: "Nike", image_url: null, price: 95.04, taxation: "VAT0", quantity: 1, delivery_time: "1-2 business days" }
+];
+
+function memoryCatalog(wtbs, { rows = STOCK, gone = [] } = {}) {
+  const placed = [];
+
+  return {
+    placed,
+    list: async () => rows.map((r) => ({ ...r })),
+    place: async ({ sellerRecordId, sku, sizeKey, reference }) => {
+      if (gone.includes(`${sku}|${sizeKey}`)) throw Object.assign(new Error("Out Of Stock"), { statusCode: 409 });
+
+      placed.push({ sellerRecordId, sku, sizeKey, reference });
+      const row = rows.find((r) => r.sku === sku && r.size_key === sizeKey);
+
+      return {
+        recordId: wtbs.addRecord(sellerRecordId, { SKU: sku, Size: row.size, "Max Price": 999, "Buying Inventory Filter": "All Inventory" }).id,
+        price: row.price,
+        taxation: row.taxation
+      };
+    }
+  };
+}
+
+function buildBuyingApi(t, { mode = "live", gone } = {}) {
+  const store = memoryStore();
+  const wtbs = memoryWantToBuys();
+  const catalog = memoryCatalog(wtbs, { gone });
+  const { app } = buildApi({ store, wtbs, catalog });
+
+  return { store, wtbs, catalog, app };
+}
+
+test("a catalogue id survives the round trip and rejects anything else", async () => {
+  const { catalogItemId, parseCatalogItemId, validateOrderInput } = await import("../lib/sellerApi.js");
+
+  const id = catalogItemId("dz5485-612", "37 1/3");
+
+  assert.deepEqual(parseCatalogItemId(id), { sku: "DZ5485-612", sizeKey: "37 1/3" });
+  assert.equal(catalogItemId("DZ5485-612", "37 1/3"), id, "stable between pulls");
+  assert.equal(parseCatalogItemId("not an id!"), null);
+  assert.equal(parseCatalogItemId(Buffer.from("nobar").toString("base64url")), null);
+
+  assert.match(validateOrderInput({}).reason, /id/);
+  assert.match(validateOrderInput({ id: "%%%" }).reason, /catalogue id/);
+  assert.match(validateOrderInput({ id, reference: "x".repeat(101) }).reason, /reference/);
+  assert.deepEqual(validateOrderInput({ id, reference: " #1001 " }).order, { sku: "DZ5485-612", sizeKey: "37 1/3", reference: "#1001" });
+});
+
+test("the catalogue lists our stock with a stable id, net price and taxation", async (t) => {
+  const { store, app } = buildBuyingApi(t);
+  const key = await issueKey(store);
+  const call = await withServer(app, t);
+
+  const res = await call("GET", "/api/v1/catalog?per_page=1", { key });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.json.data.pagination.total, 2);
+  assert.equal(res.json.data.items.length, 1);
+
+  const item = res.json.data.items[0];
+
+  assert.deepEqual(Object.keys(item), ["id", "sku", "size", "product_name", "brand", "image_url", "price", "currency", "taxation", "quantity", "delivery_time"]);
+  assert.equal(item.price, 180);
+  assert.equal(item.taxation, "MARGIN");
+
+  const filtered = await call("GET", "/api/v1/catalog?sku=dd1503-101", { key });
+
+  assert.equal(filtered.json.data.items.length, 1);
+  assert.equal(filtered.json.data.items[0].taxation, "VAT0");
+});
+
+test("an order buys the pair live and comes back as a want-to-buy to follow", async (t) => {
+  const { store, wtbs, catalog, app } = buildBuyingApi(t);
+  const key = await issueKey(store);
+  const call = await withServer(app, t);
+
+  const [item] = (await call("GET", "/api/v1/catalog", { key })).json.data.items;
+  const res = await call("POST", "/api/v1/orders", { key, body: { id: item.id, reference: "#1001" } });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.json.data.price, 180);
+  assert.equal(res.json.data.taxation, "MARGIN");
+  assert.equal(res.json.data.reference, "#1001");
+  assert.equal(res.json.data.item.sku, "DZ5485-612");
+  assert.equal(res.json.data.item.is_open, true);
+  assert.deepEqual(catalog.placed, [{ sellerRecordId: "recSELLER1", sku: "DZ5485-612", sizeKey: "42", reference: "#1001" }]);
+
+  // Same reference again: the same order, nothing bought twice.
+  const again = await call("POST", "/api/v1/orders", { key, body: { id: item.id, reference: "#1001" } });
+
+  assert.equal(again.json.data.repeated, true);
+  assert.equal(again.json.data.item.id, res.json.data.item.id);
+  assert.equal(catalog.placed.length, 1);
+
+  // Followed and cancelled under /orders as well as /want-to-buys.
+  const id = res.json.data.item.id;
+
+  assert.equal((await call("GET", `/api/v1/orders/${id}`, { key })).status, 200);
+  assert.equal((await call("DELETE", `/api/v1/orders/${id}`, { key })).json.data.item.fulfillment_status, "Cancelled");
+  assert.equal(wtbs.airtable.length, 1);
+});
+
+test("an order for a pair that is gone is refused with out_of_stock", async (t) => {
+  const { catalogItemId } = await import("../lib/sellerApi.js");
+  const { store, app } = buildBuyingApi(t, { gone: ["DZ5485-612|42"] });
+  const key = await issueKey(store);
+  const call = await withServer(app, t);
+
+  const res = await call("POST", "/api/v1/orders", { key, body: { id: catalogItemId("DZ5485-612", "42") } });
+
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, "out_of_stock");
+});
+
+test("a test key orders against the catalogue without buying anything", async (t) => {
+  const { catalogItemId } = await import("../lib/sellerApi.js");
+  const { store, wtbs, catalog, app } = buildBuyingApi(t);
+  const key = await issueKey(store, { mode: "test" });
+  const call = await withServer(app, t);
+
+  const res = await call("POST", "/api/v1/orders", { key, body: { id: catalogItemId("DD1503-101", "42.5") } });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.json.data.price, 95.04);
+  assert.equal(res.json.data.taxation, "VAT0");
+  assert.equal(catalog.placed.length, 0);
+  assert.equal(wtbs.airtable.length, 0);
+  assert.equal(wtbs.rows.test.length, 1);
+
+  const missing = await call("POST", "/api/v1/orders", { key, body: { id: catalogItemId("XX0000-000", "42") } });
+
+  assert.equal(missing.status, 409);
 });
