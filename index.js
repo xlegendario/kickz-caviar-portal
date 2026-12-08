@@ -195,6 +195,8 @@ const {
   SHADE_SERVICE_BASE_URL = "https://shade-consignment.onrender.com",
   // The same service in Nordic Sneakers mode, which holds their seller API key.
   NORDIC_SERVICE_BASE_URL = "https://nordic-consignment.onrender.com",
+  // The same service in Sneaker Lane mode, which holds their supplier API key.
+  SNEAKERLANE_SERVICE_BASE_URL = "https://sneakerlane-consignment.onrender.com",
   SELLER_SIGNUP_URL = "https://discord.com/channels/922818998163361792/1444130166703128676",
   DISCORD_BOT_BASE_URL,
   KICKZ_WTB_BOT_BASE_URL,
@@ -5029,7 +5031,8 @@ const STILL_WAITING_FOR_STOCK = new Set([
   "SneakerAsk Processing",
   "Hypeneedz Processing",
   "Shade Studios Processing",
-  "Nordic Sneakers Processing"
+  "Nordic Sneakers Processing",
+  "Sneaker Lane Processing"
 ]);
 
 /*
@@ -5910,7 +5913,7 @@ async function pollTurumReservations() {
  * A sale we made ourselves, on a marketplace, at a price we set.
  *
  * Every "<marketplace> Consignment" order is one: Shade Studios, Woovin,
- * bol, SneakerAsk, Hypeneedz, Nordic Sneakers, OBLIO.
+ * bol, SneakerAsk, Hypeneedz, Nordic Sneakers, OBLIO, Sneaker Lane.
  */
 function isMarketplaceConsignment(orderFields) {
   return /\sConsignment$/.test(asText(firstLookupValue(orderFields["Order Source"])));
@@ -10111,6 +10114,53 @@ async function requestNordicShippingLabel(orderRecordId, orderFields) {
   return { ok: true, ...data };
 }
 
+/*
+ * Sneaker Lane: a marketplace order gets its UPS label when we ask for it,
+ * and with it the order counts as shipped on their side; a website order
+ * already has one, to their store, and it is only fetched. The consignment
+ * service holds the key, makes or fetches the label and hands it to the WMS
+ * together with the order paper that goes in the box.
+ */
+async function requestSneakerLaneShippingLabel(orderRecordId, orderFields) {
+  const saleId = asText(orderFields["Marketplace Sale ID"]);
+  const orderId = displayValue(orderFields["Order ID"]) || orderRecordId;
+
+  if (!saleId) {
+    throw new Error(`No Marketplace Sale ID on ${orderId}`);
+  }
+
+  const existingLabel = orderFields["Shipping Label"];
+
+  if (Array.isArray(existingLabel) && existingLabel.length) {
+    console.log(`Label already attached for ${orderId}, nothing to fetch.`);
+    return { ok: true, already: true };
+  }
+
+  const response = await fetch(
+    `${SNEAKERLANE_SERVICE_BASE_URL.replace(/\/$/, "")}/sneakerlane/label`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-kc-secret": process.env.COUNTER_OFFERS_SECRET || ""
+      },
+      body: JSON.stringify({ order_record_id: orderRecordId, sale_id: saleId })
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      `Sneaker Lane label for ${orderId} failed: ${response.status} ${data.error || ""}`
+    );
+  }
+
+  console.log(`Sneaker Lane label attached for ${orderId}.`);
+
+  return { ok: true, ...data };
+}
+
 async function requestBolShippingLabel(orderRecordId, orderFields) {
   const orderId = displayValue(orderFields["Order ID"]) || orderRecordId;
 
@@ -10390,6 +10440,10 @@ async function requestConsignmentShippingLabel(orderRecordId) {
 
   if (marketplace === "Nordic Sneakers") {
     return await requestNordicShippingLabel(orderRecordId, orderFields);
+  }
+
+  if (marketplace === "Sneaker Lane") {
+    return await requestSneakerLaneShippingLabel(orderRecordId, orderFields);
   }
 
   // FIXED — this only set the status and posted nothing, so pressing
