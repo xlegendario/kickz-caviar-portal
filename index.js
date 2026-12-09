@@ -14596,6 +14596,9 @@ async function placeSellerApiStoreOrder({ store, sellerRecordId, sku, sizeKey, r
   };
 
   if (budget) fields["Marketplace Buying Budget"] = budget;
+  // Also in its own field, as the marketplace services write it: the admin
+  // sales list reads "Sold From", and Notes gets overwritten later.
+  if (soldFrom) fields["Sold From"] = soldFrom;
   if (quoted.image_url) fields.Picture = [{ url: quoted.image_url }];
 
   // typecast: the store's own Marketplace / Order Source / Processing choices
