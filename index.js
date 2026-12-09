@@ -10387,6 +10387,95 @@ function sanitizeForFileName(value) {
   return String(value || "label").replace(/[^A-Za-z0-9._-]+/g, "-");
 }
 
+/*
+ * The address a store wants its pairs at, or null.
+ *
+ * Filled in on the Merchant only for a store whose labels we make to its own
+ * warehouse. Street, zipcode, city and country are what Sendcloud cannot do
+ * without; with any of them missing this is not such a store, and the order
+ * takes the usual road of asking the store.
+ */
+async function storeShipToAddress(orderFields) {
+  const clientId = firstLinkedRecordId(orderFields?.["Client"]);
+
+  if (!clientId) return null;
+
+  const merchant = await airtable(MERCHANTS_TABLE).find(clientId).catch(() => null);
+  const mf = merchant?.fields || {};
+
+  const address = {
+    name: asText(mf["Ship To Name"]) || asText(mf["Store Name"]),
+    address: asText(mf["Ship To Address"]),
+    zipcode: asText(mf["Ship To Zipcode"]),
+    city: asText(mf["Ship To City"]),
+    country: asText(mf["Ship To Country"]).toUpperCase(),
+    phone: asText(mf["Ship To Phone"]),
+    email: asText(mf["Ship To Email"])
+  };
+
+  if (!address.address || !address.zipcode || !address.city || !/^[A-Z]{2}$/.test(address.country)) {
+    return null;
+  }
+
+  return address;
+}
+
+/*
+ * The store's address goes onto the order as its customer, then the WMS
+ * makes the label exactly as it does for a bol sale - which reads the
+ * customer off the order and nothing else.
+ *
+ * Written every time rather than only when empty: a Shopify order arrives
+ * with its shopper's address in these fields, and that is the one address
+ * this parcel must not go to.
+ */
+async function requestStoreAddressShippingLabel(orderRecordId, orderFields, shipTo) {
+  const orderId = displayValue(orderFields["Order ID"]) || orderRecordId;
+
+  const existingLabel = orderFields["Shipping Label"];
+
+  if (Array.isArray(existingLabel) && existingLabel.length) {
+    console.log(`Label already attached for ${orderId}, nothing to make.`);
+
+    return { ok: true, already: true };
+  }
+
+  await airtable(ORDERS_TABLE).update(orderRecordId, {
+    "Customer Name": shipTo.name,
+    "Customer Address": shipTo.address,
+    "Customer Zipcode": shipTo.zipcode,
+    "Customer City": shipTo.city,
+    "Customer Country": shipTo.country,
+    "Customer Email": shipTo.email || null,
+    "Customer Phone": shipTo.phone || null
+  });
+
+  const response = await fetch(
+    `${LOJIQ_WMS_BASE_URL.replace(/\/$/, "")}/api/request-label`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "marketplace", record_id: orderRecordId })
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      `Label to ${shipTo.city} for ${orderId} failed: ${response.status} ` +
+        `${data.error || ""} ${data.details || ""}`.trim()
+    );
+  }
+
+  console.log(
+    `📦 label to ${shipTo.name}, ${shipTo.city} made for ${orderId} ` +
+      `(${data.carrier || "?"}, tracking ${data.tracking_number || "none"}).`
+  );
+
+  return { ok: true, ...data };
+}
+
 async function requestConsignmentShippingLabel(orderRecordId) {
   if (!orderRecordId) {
     throw new Error("Missing orderRecordId");
@@ -10531,6 +10620,24 @@ async function requestConsignmentShippingLabel(orderRecordId) {
 
   if (marketplace === "Sneaker Lane") {
     return await requestSneakerLaneShippingLabel(orderRecordId, orderFields);
+  }
+
+  /*
+   * A store whose pairs we ship to its own warehouse, on a label we make.
+   *
+   * APLUG sells our consignment on its own shop and wants every pair at its
+   * address in Lodz, whoever its shopper is. Asking them for a label meant a
+   * request in their channel that we then answered ourselves, by hand. The
+   * address now sits on the Merchant ("Ship To ..."), is copied onto the
+   * order as its customer, and the WMS draws the label the way it does for
+   * bol: our sender, DPD where the consignor's country allows it and UPS
+   * everywhere else, a warehouse seller counting as NL, and the label posted
+   * to whoever ships the pair.
+   */
+  const storeShipTo = await storeShipToAddress(orderFields);
+
+  if (storeShipTo) {
+    return await requestStoreAddressShippingLabel(orderRecordId, orderFields, storeShipTo);
   }
 
   // FIXED — this only set the status and posted nothing, so pressing
