@@ -238,6 +238,29 @@ const DISCORD_SERVER_ID = "922818998163361792";
 const LOJIQ_DISCORD_SERVER_ID = process.env.LOJIQ_DISCORD_SERVER_ID || "";
 const KICKZ_DEAL_SERVER_ID = "922818998163361792";
 const CONSIGNMENT_DEAL_CATEGORY_ID = "1339532824000335883";
+
+/*
+ * Discord holds 50 channels per category, and nothing here ever closes a
+ * deal channel. Once the first category was full, guild.channels.create
+ * threw, the caller logged it as non-blocking, and a DM consignor who had
+ * accepted was never given a channel or a label (ORD-038035, 09-12-2026).
+ *
+ * Same rule as Quick Deals in the deal bot: the first category with room
+ * wins. Extra ones can be named in CONSIGNMENT_DEAL_CATEGORY_IDS; when all
+ * are full a new "<first name> 2", "3", ... is made next to the first, and
+ * found again by that name after a restart.
+ */
+const CONSIGNMENT_DEAL_CATEGORY_IDS = [
+  ...new Set([
+    CONSIGNMENT_DEAL_CATEGORY_ID,
+    ...String(process.env.CONSIGNMENT_DEAL_CATEGORY_IDS || "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean)
+  ])
+];
+
+const DISCORD_CATEGORY_CHANNEL_LIMIT = 50;
 const KICKZ_ADMIN_ROLE_ID = "942779423449579530";
 const AIRTABLE_CONSIGNMENT_CREATED_CHANNEL_ID_FIELD = "Consignment Created Channel ID";
 const INVENTORY_UNITS_TABLE = process.env.AIRTABLE_INVENTORY_UNITS_TABLE || "Inventory Units";
@@ -7422,7 +7445,7 @@ async function sendMemberWtbDealUpdate(memberWtbRecordId) {
   const channel = await guild.channels.create({
     name: channelName,
     type: ChannelType.GuildText,
-    parent: CONSIGNMENT_DEAL_CATEGORY_ID,
+    parent: await pickConsignmentDealCategory(guild),
     permissionOverwrites: [
       {
         id: guild.roles.everyone.id,
@@ -8601,6 +8624,69 @@ function sanitizeDiscordChannelName(value) {
     .slice(0, 90);
 }
 
+/*
+ * Every category a consignment or Member WTB deal channel may sit in: the
+ * configured ones, then any overflow made by pickConsignmentDealCategory.
+ */
+async function consignmentDealCategories(guild) {
+  const channels = await guild.channels.fetch();
+  const first = channels.get(CONSIGNMENT_DEAL_CATEGORY_ID);
+  const baseName = asText(first?.name);
+
+  const configured = CONSIGNMENT_DEAL_CATEGORY_IDS
+    .map((id) => channels.get(id))
+    .filter((one) => one && one.type === ChannelType.GuildCategory);
+
+  const overflow = baseName
+    ? [...channels.values()]
+        .filter(
+          (one) =>
+            one?.type === ChannelType.GuildCategory &&
+            !CONSIGNMENT_DEAL_CATEGORY_IDS.includes(one.id) &&
+            asText(one.name).startsWith(`${baseName} `) &&
+            /^\d+$/.test(asText(one.name).slice(baseName.length + 1))
+        )
+        .sort((a, b) => Number(a.name.split(" ").pop()) - Number(b.name.split(" ").pop()))
+    : [];
+
+  return { channels, first, baseName, categories: [...configured, ...overflow] };
+}
+
+async function pickConsignmentDealCategory(guild) {
+  const { channels, first, baseName, categories } = await consignmentDealCategories(guild);
+
+  const used = new Map();
+  for (const one of channels.values()) {
+    const parentId = asText(one?.parentId);
+    if (parentId) used.set(parentId, (used.get(parentId) || 0) + 1);
+  }
+
+  const withRoom = categories.find((one) => (used.get(one.id) || 0) < DISCORD_CATEGORY_CHANNEL_LIMIT);
+  if (withRoom) return withRoom.id;
+
+  if (!first) {
+    throw new Error(`Consignment deal category ${CONSIGNMENT_DEAL_CATEGORY_ID} not found`);
+  }
+
+  const number = categories.length + 1;
+  const created = await guild.channels.create({
+    name: `${baseName} ${number}`,
+    type: ChannelType.GuildCategory,
+    position: first.position + 1,
+    permissionOverwrites: [...first.permissionOverwrites.cache.values()].map((one) => ({
+      id: one.id,
+      type: one.type,
+      allow: one.allow.bitfield,
+      deny: one.deny.bitfield
+    })),
+    reason: "Consignment deal categories full"
+  });
+
+  console.log(`📁 Consignment deal categories full - made "${created.name}" (${created.id})`);
+
+  return created.id;
+}
+
 async function createConsignmentDealChannelForDmSeller({
   seller,
   offer,
@@ -8671,8 +8757,9 @@ async function createConsignmentDealChannelForDmSeller({
    * second run then finds the first one rather than opening a twin beside it.
    */
   if (!orderRecordId) {
+    const dealCategoryIds = (await consignmentDealCategories(guild)).categories.map((one) => one.id);
     const twin = (await guild.channels.fetch().catch(() => null))?.find(
-      (one) => one?.name === channelName && asText(one?.parentId) === asText(CONSIGNMENT_DEAL_CATEGORY_ID)
+      (one) => one?.name === channelName && dealCategoryIds.includes(asText(one?.parentId))
     );
 
     if (twin) {
@@ -8683,7 +8770,7 @@ async function createConsignmentDealChannelForDmSeller({
   const channel = await guild.channels.create({
     name: channelName,
     type: ChannelType.GuildText,
-    parent: CONSIGNMENT_DEAL_CATEGORY_ID,
+    parent: await pickConsignmentDealCategory(guild),
     permissionOverwrites: [
       {
         id: guild.roles.everyone.id,
@@ -17788,6 +17875,85 @@ async function pickBrokerConsignor(line) {
  * Called again after a no: it picks the next cheapest holder, which is why
  * nothing here remembers a decision beyond "this one has been asked".
  */
+/*
+ * The deal update a confirmed consignment never got, sent again.
+ *
+ * The confirm path sends it non-blocking, so when it fails (a full Discord
+ * category, ORD-038035) the unit stands and the consignor hears nothing.
+ * This rebuilds the same arguments from the order, its unit and its seller
+ * offer. An existing deal channel is reused, never doubled.
+ */
+app.post("/api/internal/consignment/deal-update", async (req, res) => {
+  try {
+    const refusal = serviceCallRefusal(req);
+
+    if (refusal) {
+      return res.status(refusal.status).json({ error: refusal.error });
+    }
+
+    const orderRecordId = asText(req.body?.order_record_id);
+
+    if (!/^rec[A-Za-z0-9]{14}$/.test(orderRecordId)) {
+      return res.status(400).json({ error: "Missing or invalid order_record_id" });
+    }
+
+    const orderFields = (await airtable(ORDERS_TABLE).find(orderRecordId)).fields || {};
+    const unitId = firstLinkedRecordId(orderFields["Linked Inventory Unit"]);
+
+    if (!unitId) {
+      return res.status(409).json({ error: "This order has no inventory unit yet." });
+    }
+
+    const unitFields = (await airtable(INVENTORY_UNITS_TABLE).find(unitId)).fields || {};
+    const sellerRecordId = firstLinkedRecordId(unitFields["Seller ID"]);
+    const sellerOfferRecordId = firstLinkedRecordId(unitFields["Seller Offer"]);
+
+    if (!sellerRecordId || !sellerOfferRecordId) {
+      return res.status(409).json({ error: "The unit has no seller or seller offer." });
+    }
+
+    const consignorRecord = await airtable(SELLERS_TABLE).find(sellerRecordId);
+    const sellerFields = consignorRecord.fields || {};
+    const offerFields = (await airtable(SELLER_OFFERS_TABLE).find(sellerOfferRecordId)).fields || {};
+
+    const hasOwnChannel = !!asText(sellerFields["Consignment Confirmation Channel ID"]);
+    const price = numberValue(offerFields["Seller Offer"]) || numberValue(unitFields["Purchase Price"]);
+
+    const sent = await sendConsignmentDealUpdateDiscordMessage({
+      seller: {
+        seller_id: asText(sellerFields["Seller ID"]),
+        discord_id: asText(sellerFields["Discord ID"]),
+        deal_updates_channel_id: asText(sellerFields["Deal Updates Channel ID"]),
+        labels_channel_id: asText(sellerFields["Labels Channel ID"]),
+        consignment_offer_channel_id: asText(sellerFields["Consignment Offer Channel ID"]),
+        consignment_confirmation_channel_id: asText(sellerFields["Consignment Confirmation Channel ID"])
+      },
+      offer: {
+        id: sellerOfferRecordId,
+        order_record_id: orderRecordId,
+        order_id: asText(orderFields["Order ID"]),
+        source_type: "order",
+        seller_record_id: sellerRecordId,
+        seller_id: asText(sellerFields["Seller ID"]),
+        product_name: asText(unitFields["Product Name"]),
+        sku: asText(unitFields["SKU"]),
+        size: asText(unitFields["Size"]),
+        brand: asText(unitFields["Brand"]),
+        vat_type: asText(unitFields["VAT Type"]) || asText(offerFields["Offer VAT Type"]),
+        seller_price: price,
+        offer_price: price,
+        discord_delivery_type: hasOwnChannel ? "channel" : "dm"
+      },
+      inventoryUnitRecordId: unitId
+    });
+
+    return res.status(200).json({ ok: true, order_id: asText(orderFields["Order ID"]), sent });
+  } catch (error) {
+    console.error("consignment deal-update resend failed:", error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 app.post("/api/internal/broker/offer", async (req, res) => {
   try {
     const refusal = serviceCallRefusal(req);
