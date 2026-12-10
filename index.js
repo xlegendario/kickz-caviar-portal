@@ -21619,6 +21619,13 @@ app.post("/api/internal/marketplace/label-after-arrival", async (req, res) => {
      * label, or the store's label request.
      */
     if (asText(fields["Inbound Batch"])) {
+      // A pair that already has its buyer's label (a store label made before
+      // the pair came to us, e.g. Select Store ES->ES) leaves on that label.
+      // Asking again would send the store a second request.
+      if (asText(fields["Tracking Number"])) {
+        return res.json({ ok: true, already: true, message: "Label already on the order; ship it on that label." });
+      }
+
       const result = await requestConsignmentShippingLabel(orderRecordId);
 
       return res.json({ ok: true, ...result });
