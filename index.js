@@ -28,6 +28,12 @@ import {
   orderPairsForForwarding,
   priceDifferences
 } from "./lib/partnerStock.js";
+import {
+  createShippingRules,
+  INBOUND_STATUS,
+  inboundBatchCode,
+  belongsToSeller
+} from "./lib/shippingRules.js";
 import { createAsiaPartnerFlow } from "./lib/asiaPartner.js";
 
 import compression from "compression";
@@ -10476,6 +10482,90 @@ async function requestStoreAddressShippingLabel(orderRecordId, orderFields, ship
   return { ok: true, ...data };
 }
 
+/*
+ * NEW - shipping rules: a consignor who cannot post this order's label.
+ *
+ * UPS holds parcels from Romania, Hungary and the Czech Republic in Vecses
+ * when the label names a sender from another country, and every label we or
+ * a channel hand out does. lib/shippingRules.js decides from the seller and
+ * the Merchants row; when the answer is "via_warehouse" the pair is not given
+ * a label at all here. It joins the consignor's inbound batch: he ships all
+ * such pairs to us in one box, on one return label with his own address as
+ * the sender, from the Inbound batch card on his dashboard. Once the box is
+ * scanned in, label-after-arrival runs this function again and the order
+ * takes its ordinary path from Huizen.
+ */
+let shippingRulesInstance = null;
+
+function shippingRules() {
+  if (!shippingRulesInstance) {
+    shippingRulesInstance = createShippingRules({
+      airtable,
+      sellersTable: SELLERS_TABLE,
+      merchantsTable: MERCHANTS_TABLE,
+      dpdForCountry: async (country) =>
+        /DPD/i.test((await getPreferredCourierForCountryCode(country)).preferredCourier || "")
+    });
+  }
+
+  return shippingRulesInstance;
+}
+
+async function routeOrderToInboundBatch(orderRecordId, orderFields) {
+  const status = asText(orderFields["Inbound Status"]);
+  const orderId = displayValue(orderFields["Order ID"]) || orderRecordId;
+
+  if (status === INBOUND_STATUS.received) return null;
+
+  if (status === INBOUND_STATUS.inBatch || asText(orderFields["Inbound Batch"])) {
+    return {
+      ok: true,
+      already: true,
+      inbound: true,
+      batched: true,
+      inbound_batch: asText(orderFields["Inbound Batch"]),
+      tracking_number: asText(orderFields["Inbound Tracking Number"])
+    };
+  }
+
+  // A pair already on its way to us on an inbound label of the old kind
+  // keeps that label.
+  if (asText(orderFields["Inbound Tracking Number"])) return null;
+
+  const decision = await shippingRules()
+    .routeForOrder(orderFields)
+    .catch((err) => {
+      console.error(`Shipping rules for ${orderId} could not be read, old path:`, err.message);
+      return null;
+    });
+
+  if (decision?.route === "blocked") {
+    console.warn(
+      `Shipping rules: ${orderId} is on a channel its consignor cannot ship and that does not ` +
+        `allow our warehouse. The order predates the rule; it takes the old path.`
+    );
+  }
+
+  if (decision?.route !== "via_warehouse") return null;
+
+  await airtable(ORDERS_TABLE).update(
+    orderRecordId,
+    { "Inbound Status": INBOUND_STATUS.inBatch },
+    { typecast: true }
+  );
+
+  console.log(`📦 ${orderId} joins the inbound batch of ${decision.seller?.sellerId || "its consignor"}.`);
+
+  return {
+    ok: true,
+    inbound: true,
+    batched: true,
+    message:
+      "This pair goes to our warehouse first. It was added to your inbound batch: " +
+      "open your dashboard, Inbound batch, and ship all pairs there in one box."
+  };
+}
+
 async function requestConsignmentShippingLabel(orderRecordId) {
   if (!orderRecordId) {
     throw new Error("Missing orderRecordId");
@@ -10493,6 +10583,10 @@ async function requestConsignmentShippingLabel(orderRecordId) {
   const orderFields = orderRecord?.fields || {};
 
   const marketplace = asText(orderFields["Marketplace"]);
+
+  const inboundBatch = await routeOrderToInboundBatch(orderRecordId, orderFields);
+
+  if (inboundBatch) return inboundBatch;
 
   if (marketplace === "SneakerAsk") {
     return await attachSneakerAskShippingLabel(orderRecordId, orderFields);
@@ -13847,8 +13941,10 @@ function consignmentInteractionHandler(client) {
           where his parcel was. The button is deliberately left as it is, so
           pressing again is the obvious next thing to try.
         */
+        let labelResult = null;
+
         try {
-          await requestConsignmentShippingLabel(orderRecordId);
+          labelResult = await requestConsignmentShippingLabel(orderRecordId);
         } catch (err) {
           console.error(`Consignment label for ${orderRecordId} failed:`, err);
 
@@ -13925,6 +14021,16 @@ function consignmentInteractionHandler(client) {
             consignmentLabelButtonRow({ orderRecordId, state: "requested" })
           ]
         });
+
+        if (labelResult?.batched) {
+          await interaction.followUp({
+            content:
+              "📦 This pair goes to our warehouse first, so there is no label for the buyer. " +
+              "It was added to your **Inbound batch**: open your dashboard and ship all pairs " +
+              "in that batch together in ONE box, on the one return label you get there.",
+            flags: 64
+          }).catch(() => {});
+        }
 
         if (parcelSiblings.length) {
           await setParcelDealEmbedsState(parcelSiblings, {
@@ -21428,13 +21534,27 @@ app.post("/api/internal/marketplace/label-after-arrival", async (req, res) => {
 
     await recordInboundArrival(orderRecordId, fields);
 
-    if (marketplace !== "Woovin") {
-      return res.status(400).json({ error: `${marketplace || "This order"} has no label to fetch on arrival` });
+    if (marketplace === "Woovin") {
+      const result = await requestWoovinShippingLabel(orderRecordId, fields);
+
+      return res.json({ ok: true, ...result });
     }
 
-    const result = await requestWoovinShippingLabel(orderRecordId, fields);
+    /*
+     * NEW - a pair that came in an inbound batch.
+     *
+     * Its order is anything: bol, Nordic, SneakerAsk, a store. Inbound Status
+     * is Received now, so the shipping rules see a pair in Huizen and the
+     * ordinary Request Label runs - our label from NL, the marketplace's
+     * label, or the store's label request.
+     */
+    if (asText(fields["Inbound Batch"])) {
+      const result = await requestConsignmentShippingLabel(orderRecordId);
 
-    return res.json({ ok: true, ...result });
+      return res.json({ ok: true, ...result });
+    }
+
+    return res.status(400).json({ error: `${marketplace || "This order"} has no label to fetch on arrival` });
   } catch (err) {
     console.error("label-after-arrival failed:", err);
 
@@ -35908,6 +36028,9 @@ async function findSellerRecordBySellerCode(sellerCode) {
 }
 
 async function getSellerCountryCodeForOrder(orderFields) {
+  // NEW - a pair that came in through an inbound batch leaves from Huizen.
+  if (asText(orderFields["Inbound Status"]) === INBOUND_STATUS.received) return "NL";
+
   // "Linked Seller ID" is a lookup that can hold either a record id or a
   // seller code like SE-00001, so both shapes are handled.
   const linkedSellerValues = Array.isArray(orderFields["Linked Seller ID"])
@@ -36132,8 +36255,24 @@ async function postLabelRequestForOrder(orderRecordId) {
   // but no instruction text.
   const sellerCountryCode = await getSellerCountryCodeForOrder(f);
 
-  const { preferredCourier, instructionText } =
+  let { preferredCourier, instructionText } =
     await getPreferredCourierForCountryCode(sellerCountryCode);
+
+  /*
+   * NEW - shipping rules: only the carrier the consignor can post.
+   *
+   * A Hungarian consignor can hand in a DPD label with the store's address
+   * as sender, but a UPS one sits in Vecses for weeks. The routing row for
+   * HU offers both, so the store is told which one, and only that one.
+   */
+  const restriction = await shippingRules().routeForOrder(f).catch(() => null);
+
+  if (restriction?.route === "direct" && restriction.carriers?.length) {
+    preferredCourier = restriction.carriers.join("/");
+    instructionText =
+      `Please provide a ${restriction.carriers.join(" or ")} label only. ` +
+      `This consignor cannot ship other carriers' labels from his country.`;
+  }
 
   const courierInstruction =
     instructionText ||
@@ -36236,6 +36375,173 @@ app.post("/api/dashboard/request-label", async (req, res) => {
       error: "Failed to request label",
       details: err.message
     });
+  }
+});
+
+/*
+ * NEW - the consignor's inbound batch.
+ *
+ * Every pair that has to come to our warehouse first (see
+ * routeOrderToInboundBatch) waits here until he ships them: he ticks the
+ * pairs that go in one box, gives its weight, and gets one return label with
+ * his own address as the sender. The pairs that went out in earlier boxes
+ * stay listed with their box until the box is scanned in.
+ */
+const INBOUND_BATCH_FIELDS = [
+  "Order ID",
+  "Product Name",
+  "SKU",
+  "Size",
+  "Marketplace",
+  "Store Name",
+  "Fulfillment Status",
+  "Inbound Status",
+  "Inbound Batch",
+  "Inbound Tracking Number",
+  "Inbound Label URL",
+  "Claimed Seller ID",
+  "Linked Seller ID",
+  "Final Offer Seller ID"
+];
+
+async function inboundBatchOrdersFor(sellerRecordId) {
+  const seller = await airtable(SELLERS_TABLE).find(sellerRecordId);
+  const who = {
+    recordId: seller.id,
+    sellerId: asText(seller.fields["Seller ID"]).trim().toUpperCase()
+  };
+
+  const rows = await airtable(ORDERS_TABLE)
+    .select({
+      fields: INBOUND_BATCH_FIELDS,
+      filterByFormula: `OR({Inbound Status} = '${INBOUND_STATUS.inBatch}', AND({Inbound Batch} != '', {Inbound Status} != '${INBOUND_STATUS.received}'))`
+    })
+    .all();
+
+  return {
+    seller: who,
+    rows: rows.filter(
+      (row) =>
+        belongsToSeller(row.fields, who) &&
+        !["Cancelled", "Returned"].includes(asText(row.fields["Fulfillment Status"]))
+    )
+  };
+}
+
+function inboundBatchItem(row) {
+  const f = row.fields;
+
+  return {
+    order_record_id: row.id,
+    order_id: displayValue(f["Order ID"]),
+    product_name: displayValue(f["Product Name"]),
+    sku: displayValue(f["SKU"]),
+    size: displayValue(f["Size"]),
+    channel: asText(f["Marketplace"]) || displayValue(f["Store Name"])
+  };
+}
+
+app.get("/api/dashboard/inbound-batch", async (req, res) => {
+  try {
+    const sellerRecordId = asText(req.query.seller_record_id);
+    if (!sellerRecordId) return res.status(400).json({ error: "Missing seller_record_id" });
+
+    const { rows } = await inboundBatchOrdersFor(sellerRecordId);
+
+    const open = rows
+      .filter((row) => !asText(row.fields["Inbound Batch"]))
+      .map(inboundBatchItem);
+
+    const boxes = new Map();
+
+    for (const row of rows.filter((r) => asText(r.fields["Inbound Batch"]))) {
+      const code = asText(row.fields["Inbound Batch"]);
+
+      if (!boxes.has(code)) {
+        boxes.set(code, {
+          batch: code,
+          status: asText(row.fields["Inbound Status"]),
+          tracking_number: asText(row.fields["Inbound Tracking Number"]),
+          label_url: asText(row.fields["Inbound Label URL"]),
+          items: []
+        });
+      }
+
+      boxes.get(code).items.push(inboundBatchItem(row));
+    }
+
+    res.json({ open, shipped: [...boxes.values()] });
+  } catch (err) {
+    console.error("Failed to load inbound batch:", err);
+    res.status(500).json({ error: "Failed to load inbound batch", details: err.message });
+  }
+});
+
+app.post("/api/dashboard/inbound-batch/ship", async (req, res) => {
+  try {
+    const sellerRecordId = asText(req.body?.seller_record_id);
+    const picked = [...new Set((req.body?.order_record_ids || []).map(asText).filter(Boolean))];
+    const weightKg = Number(req.body?.weight_kg);
+
+    if (!sellerRecordId) return res.status(400).json({ error: "Missing seller_record_id" });
+    if (!picked.length) return res.status(400).json({ error: "Tick at least one pair for this box" });
+    if (!(weightKg > 0 && weightKg <= 30)) {
+      return res.status(400).json({ error: "Give the weight of the box in kg (up to 30)" });
+    }
+
+    const { seller, rows } = await inboundBatchOrdersFor(sellerRecordId);
+
+    const open = new Map(
+      rows.filter((row) => !asText(row.fields["Inbound Batch"])).map((row) => [row.id, row])
+    );
+
+    const missing = picked.filter((id) => !open.has(id));
+
+    if (missing.length) {
+      return res.status(409).json({
+        error: "Some of these pairs are no longer waiting in your batch. Reload the page and try again."
+      });
+    }
+
+    const batchCode = inboundBatchCode(seller.sellerId);
+
+    const response = await fetch(`${LOJIQ_WMS_BASE_URL.replace(/\/$/, "")}/api/inbound-batch/label`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-kc-secret": process.env.COUNTER_OFFERS_SECRET || ""
+      },
+      body: JSON.stringify({
+        seller_record_id: seller.recordId,
+        order_record_ids: picked,
+        batch_code: batchCode,
+        weight_kg: weightKg
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      console.error(`Inbound batch ${batchCode} label failed:`, response.status, data);
+
+      return res.status(502).json({
+        error: "The label for this box could not be made. Nothing was changed - please try again or contact us.",
+        details: data.error || data.details || `WMS ${response.status}`
+      });
+    }
+
+    console.log(`📦 ${batchCode}: ${picked.length} pair(s), ${data.tracking_number || "no tracking"}.`);
+
+    res.json({
+      ok: true,
+      batch: batchCode,
+      tracking_number: data.tracking_number || "",
+      label_url: data.label_url || "",
+      items: picked.map((id) => inboundBatchItem(open.get(id)))
+    });
+  } catch (err) {
+    console.error("Inbound batch ship failed:", err);
+    res.status(500).json({ error: "Failed to ship the inbound batch", details: err.message });
   }
 });
 

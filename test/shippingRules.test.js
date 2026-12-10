@@ -1,0 +1,65 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  shippingRoute,
+  createShippingRules,
+  inboundBatchCode,
+  belongsToSeller,
+  orderSupplier
+} from "../lib/shippingRules.js";
+
+const rares = { upsOwnOnly: true, dpdOwnOnly: true };
+const domi = { upsOwnOnly: true, dpdOwnOnly: false };
+
+test("the same rule as the listing sync", () => {
+  assert.equal(shippingRoute({}, { madeBy: "Them", carrier: "UPS" }).route, "direct");
+  assert.equal(shippingRoute(rares, { madeBy: "Us", viaAllowed: true }).route, "via_warehouse");
+  assert.equal(shippingRoute(rares, { madeBy: "Them", carrier: "UPS", viaAllowed: false }).route, "blocked");
+  assert.deepEqual(shippingRoute(domi, { madeBy: "Them", carrier: "DPD" }), { route: "direct", carriers: ["DPD"] });
+  assert.equal(shippingRoute(domi, { madeBy: "Them", carrier: "UPS", viaAllowed: true }).route, "via_warehouse");
+});
+
+function fakeAirtable({ sellers, merchants }) {
+  return (table) => ({
+    select: () => ({ all: async () => (table === "Sellers" ? sellers : []) }),
+    find: async (id) => {
+      const row = merchants[id];
+      if (!row) throw new Error("not found");
+      return { id, fields: row };
+    }
+  });
+}
+
+test("routeForOrder: a restricted claimer on bol goes via the warehouse, a received pair is direct", async () => {
+  const rules = createShippingRules({
+    airtable: fakeAirtable({
+      sellers: [
+        { id: "recRares", fields: { "Seller ID": "SE-00814", "Country Code": "RO", "UPS Own Sender Only?": true, "DPD Own Sender Only?": true } }
+      ],
+      merchants: { recBol: { "Label Made By": "Us", "Via Warehouse Allowed?": true } }
+    }),
+    sellersTable: "Sellers",
+    merchantsTable: "Merchants",
+    dpdForCountry: async () => false
+  });
+
+  const order = { Client: ["recBol"], "Final Offer Seller ID": "SE-00814" };
+
+  assert.equal((await rules.routeForOrder(order)).route, "via_warehouse");
+  assert.equal((await rules.routeForOrder({ ...order, "Inbound Status": "Received" })).route, "direct");
+  assert.equal((await rules.routeForOrder({ ...order, "Final Offer Seller ID": "SE-00001" })).route, "direct");
+  assert.equal(
+    (await rules.routeForOrder({ Client: ["recBol"], "Claimed Seller ID": ["recRares"] })).route,
+    "via_warehouse"
+  );
+});
+
+test("batch codes and ownership", () => {
+  assert.equal(inboundBatchCode("SE-00814", new Date(Date.UTC(2026, 11, 10, 14, 32))), "IB-SE00814-1012-1432");
+
+  const fields = { "Final Offer Seller ID": ["SE-00814"], "Claimed Seller ID": [] };
+
+  assert.deepEqual(orderSupplier(fields), { recordId: "", sellerId: "SE-00814" });
+  assert.equal(belongsToSeller(fields, { recordId: "recRares", sellerId: "SE-00814" }), true);
+  assert.equal(belongsToSeller(fields, { recordId: "recX", sellerId: "SE-00035" }), false);
+});
