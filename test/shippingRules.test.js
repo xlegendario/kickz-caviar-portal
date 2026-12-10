@@ -19,9 +19,9 @@ test("the same rule as the listing sync", () => {
   assert.equal(shippingRoute(domi, { madeBy: "Them", carrier: "UPS", viaAllowed: true }).route, "via_warehouse");
 });
 
-function fakeAirtable({ sellers, merchants }) {
+function fakeAirtable({ sellers, merchants, countries }) {
   return (table) => ({
-    select: () => ({ all: async () => (table === "Sellers" ? sellers : []) }),
+    select: () => ({ all: async () => (table === "Sellers" ? sellers : table === "Routing" ? countries || [] : []) }),
     find: async (id) => {
       const row = merchants[id];
       if (!row) throw new Error("not found");
@@ -62,4 +62,26 @@ test("batch codes and ownership", () => {
   assert.deepEqual(orderSupplier(fields), { recordId: "", sellerId: "SE-00814" });
   assert.equal(belongsToSeller(fields, { recordId: "recRares", sellerId: "SE-00814" }), true);
   assert.equal(belongsToSeller(fields, { recordId: "recX", sellerId: "SE-00035" }), false);
+});
+
+test("the country decides: a new Hungarian seller cannot post a store's UPS label", async () => {
+  const rules = createShippingRules({
+    airtable: fakeAirtable({
+      sellers: [{ id: "recNewHu", fields: { "Seller ID": "SE-00999", "Country Code": "HU" } }],
+      countries: [{ id: "recHU", fields: { "Country Code": "HU", "UPS Own Sender Only?": true } }],
+      merchants: {
+        recMadonnina: { "Label Made By": "Them", "Label Carrier": "UPS", "Via Warehouse Allowed?": true },
+        recGenky: { "Label Made By": "Them", "Label Carrier": "Label Routing", "Via Warehouse Allowed?": true }
+      }
+    }),
+    sellersTable: "Sellers",
+    merchantsTable: "Merchants",
+    routingTable: "Routing",
+    dpdForCountry: async (c) => c === "HU"
+  });
+
+  const base = { "Final Offer Seller ID": "SE-00999" };
+
+  assert.equal((await rules.routeForOrder({ ...base, Client: ["recMadonnina"] })).route, "via_warehouse");
+  assert.deepEqual((await rules.routeForOrder({ ...base, Client: ["recGenky"] })).carriers, ["DPD"]);
 });

@@ -10503,6 +10503,7 @@ function shippingRules() {
       airtable,
       sellersTable: SELLERS_TABLE,
       merchantsTable: MERCHANTS_TABLE,
+      routingTable: LABEL_REQUEST_ROUTING_TABLE,
       dpdForCountry: async (country) =>
         /DPD/i.test((await getPreferredCourierForCountryCode(country)).preferredCourier || "")
     });
@@ -21515,6 +21516,75 @@ async function recordInboundArrival(orderRecordId, fields) {
 
   if (error) console.error(`Inbound arrival of ${reference} not recorded:`, error.message);
 }
+
+/*
+ * NEW - the shipping rules, asked by the WMS.
+ *
+ * The WMS sends store label requests on its own (Discord Request Label,
+ * Labels On Contract) and posts store labels on to the consignor. Both ask
+ * here first, so the rule lives in one place:
+ *
+ *   - before a label request: "via_warehouse" puts the order in the
+ *     consignor's inbound batch and the store is not asked yet; "direct"
+ *     with carriers names the only carriers the store may use.
+ *   - with label_carrier, after a store uploaded a label: a carrier the
+ *     consignor cannot post (Madonnina's UPS label for a Hungarian seller,
+ *     10-12-2026) holds the label for Huizen and puts the pair in his batch.
+ */
+app.post("/api/internal/shipping-route", async (req, res) => {
+  if (!hasInternalSecret(req)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  try {
+    const orderRecordId = asText(req.body?.order_record_id);
+    const labelCarrier = asText(req.body?.label_carrier).toUpperCase();
+
+    if (!orderRecordId) return res.status(400).json({ error: "Missing order_record_id" });
+
+    const record = await airtable(ORDERS_TABLE).find(orderRecordId);
+    const fields = record.fields || {};
+
+    if (asText(fields["Inbound Status"]) === INBOUND_STATUS.received) {
+      return res.json({ ok: true, route: "direct", carriers: null, received: true });
+    }
+
+    const decision = await shippingRules().routeForOrder(fields);
+    const seller = decision.seller || null;
+
+    if (labelCarrier) {
+      const cannotPost =
+        !!seller &&
+        ((labelCarrier === "UPS" && seller.upsOwnOnly) || (labelCarrier === "DPD" && seller.dpdOwnOnly));
+
+      if (!cannotPost) return res.json({ ok: true, hold: false });
+
+      await airtable(ORDERS_TABLE).update(
+        orderRecordId,
+        { "Inbound Status": INBOUND_STATUS.inBatch },
+        { typecast: true }
+      );
+
+      console.warn(
+        `Shipping rules: ${displayValue(fields["Order ID"]) || orderRecordId} got a ${labelCarrier} label that ` +
+          `${seller.sellerId || "its consignor"} cannot post; held for Huizen, pair joins the inbound batch.`
+      );
+
+      return res.json({ ok: true, hold: true, seller_id: seller.sellerId || "" });
+    }
+
+    if (decision.route === "via_warehouse") {
+      const batched = await routeOrderToInboundBatch(orderRecordId, fields);
+
+      return res.json({ ok: true, route: "via_warehouse", batched: !!batched?.batched });
+    }
+
+    return res.json({ ok: true, route: decision.route, carriers: decision.carriers || null });
+  } catch (err) {
+    console.error("shipping-route failed:", err);
+    return res.status(500).json({ error: err.message });
+  }
+});
 
 app.post("/api/internal/marketplace/label-after-arrival", async (req, res) => {
   if (!hasInternalSecret(req)) {
