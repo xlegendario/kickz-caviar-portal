@@ -10518,6 +10518,9 @@ async function routeOrderToInboundBatch(orderRecordId, orderFields) {
 
   if (status === INBOUND_STATUS.received) return null;
 
+  // Admin override: this order ships on the buyer's label from the seller.
+  if (orderFields["Ship Direct?"] === true) return null;
+
   if (status === INBOUND_STATUS.inBatch || asText(orderFields["Inbound Batch"])) {
     return {
       ok: true,
