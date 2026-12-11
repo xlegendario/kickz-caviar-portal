@@ -21556,6 +21556,10 @@ app.post("/api/internal/shipping-route", async (req, res) => {
     const seller = decision.seller || null;
 
     if (labelCarrier) {
+      // Ship Direct? is the admin's word that this consignor posts this
+      // label himself (ORD-038577, 11-12-2026: Jiri, edited sender).
+      if (fields["Ship Direct?"] === true) return res.json({ ok: true, hold: false });
+
       const cannotPost =
         !!seller &&
         ((labelCarrier === "UPS" && seller.upsOwnOnly) || (labelCarrier === "DPD" && seller.dpdOwnOnly));
