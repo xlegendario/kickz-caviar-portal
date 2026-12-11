@@ -82,8 +82,9 @@
       .map(
         (it) => `<tr>
           <td><input type="checkbox" class="ib-pick" value="${esc(it.order_record_id)}" checked></td>
-          <td>${esc(it.order_id)}</td><td>${esc(it.product_name)}</td><td>${esc(it.sku)}</td>
-          <td>${esc(it.size)}</td><td>${esc(it.channel)}</td></tr>`
+          <td style="white-space:nowrap">${esc(it.order_id)}</td>
+          <td style="white-space:normal;word-break:break-word;max-width:420px">${esc(it.product_name)}</td>
+          <td style="white-space:nowrap">${esc(it.sku)}</td><td style="white-space:nowrap">${esc(it.size)}</td></tr>`
       )
       .join("");
 
@@ -112,7 +113,7 @@
       </div>
       ${open.length ? `
         <div class="dashboard-table-wrap"><table class="dashboard-table">
-          <thead><tr><th></th><th>Order</th><th>Product</th><th>SKU</th><th>Size</th><th>Sold on</th></tr></thead>
+          <thead><tr><th></th><th>Order</th><th>Product</th><th>SKU</th><th>Size</th></tr></thead>
           <tbody>${openRows}</tbody></table></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">
           <button class="dashboard-refresh-btn" type="button" id="ibShip">Ship box</button>
@@ -148,7 +149,7 @@
         const out = await res.json().catch(() => ({}));
 
         if (!res.ok) {
-          msg.textContent = out.error || "Something went wrong.";
+          msg.textContent = (out.error || "Something went wrong.") + (out.details ? ` (${out.details})` : "");
           ship.disabled = false;
           return;
         }
