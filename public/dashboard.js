@@ -3412,7 +3412,8 @@ function oneRowPerParcel(items) {
       order_id: item.order_id,
       payout: item.payout,
       vat_type: item.vat_type,
-      date: item.date
+      date: item.date,
+      packed: !!item.packed
     });
   }
 
@@ -3499,7 +3500,67 @@ function parcelChildRows(item) {
     .join("");
 }
 
+/*
+ * NEW - Ready to Ship in two: Unpacked and Packed.
+ *
+ * With many sales it was unclear which labels were already printed and
+ * boxed until the carrier scanned them. Opening a label (here or through the
+ * Discord link) marks the pair packed; a parcel of several pairs is packed
+ * when all of them are.
+ */
+let readyPackedView = "unpacked";
+let readyLastItems = [];
+
+function readyRowPacked(item) {
+  return Array.isArray(item.parcel_pairs) && item.parcel_pairs.length
+    ? item.parcel_pairs.every((pair) => pair.packed)
+    : !!item.packed;
+}
+
+function readyUnitIds(item) {
+  return Array.isArray(item.parcel_pairs) && item.parcel_pairs.length
+    ? item.parcel_pairs.map((pair) => pair.id).filter(Boolean)
+    : [item.id].filter(Boolean);
+}
+
+function readyPackedBar(items) {
+  const packed = items.filter(readyRowPacked).length;
+  const unpacked = items.length - packed;
+  const tab = (key, label, n) => `
+    <button type="button" class="dashboard-refresh-btn" data-ready-view="${key}"
+      style="${readyPackedView === key ? "font-weight:700;outline:2px solid currentColor" : "opacity:.7"}">
+      ${label} (${n})
+    </button>`;
+
+  return `
+    <tr class="dashboard-ready-view-row">
+      <td colspan="${skeletonColumns.length}">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${tab("unpacked", "Unpacked", unpacked)}
+          ${tab("packed", "Packed", packed)}
+          <span style="font-size:12px;opacity:.7">A pair moves to Packed once you open its label.</span>
+        </div>
+      </td>
+    </tr>`;
+}
+
 function renderReadyToShipRows(items) {
+  readyLastItems = items;
+  renderReadyToShipView();
+}
+
+function renderReadyToShipView() {
+  const all = readyLastItems;
+  const items = all.filter((item) => readyRowPacked(item) === (readyPackedView === "packed"));
+
+  renderReadyToShipTable(items);
+
+  if (all.length) {
+    dashboardTableBody.insertAdjacentHTML("afterbegin", readyPackedBar(all));
+  }
+}
+
+function renderReadyToShipTable(items) {
   dashboardTableBody
     .closest(".dashboard-table")
     ?.classList.remove("open-offers-table");
@@ -3525,7 +3586,7 @@ function renderReadyToShipRows(items) {
             ? `<button
                   class="dashboard-mobile-btn dashboard-mobile-download-btn"
                   type="button"
-                  data-label-url="${escapeHtml(item.label_url)}"
+                  data-label-url="${escapeHtml(item.label_url)}" data-unit-ids="${escapeHtml(readyUnitIds(item).join(","))}"
                   title="Download label"
                 >
                   <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
@@ -3577,7 +3638,7 @@ function renderReadyToShipRows(items) {
                 <button
                   class="dashboard-download-btn"
                   type="button"
-                  data-label-url="${escapeHtml(item.label_url)}"
+                  data-label-url="${escapeHtml(item.label_url)}" data-unit-ids="${escapeHtml(readyUnitIds(item).join(","))}"
                   title="Download label"
                 >
                   <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
@@ -3954,15 +4015,27 @@ function renderConfirmedRows(items) {
         }
 
         ${
-          canRequestLabel(item)
+          item.in_batch
+            ? `
+              <button
+                class="dashboard-mobile-btn dashboard-mobile-request-label-btn"
+                type="button"
+                disabled
+                title="Waiting in your inbound batch. Remove it there with the cross to undo."
+              >
+                📦 In batch
+              </button>
+            `
+            : canRequestLabel(item)
             ? `
               <button
                 class="dashboard-mobile-btn dashboard-mobile-request-label-btn"
                 type="button"
                 data-request-label-id="${escapeHtml(item.order_record_id || "")}"
                 data-member-wtb-record-id="${escapeHtml(item.member_wtb_record_id || "")}"
+                ${item.add_to_batch ? 'data-add-to-batch="1" title="This pair goes to our warehouse first, in your inbound batch"' : ""}
               >
-                Request Label
+                ${item.add_to_batch ? "+ Add to batch" : "Request Label"}
               </button>
             `
             : ""
@@ -3999,15 +4072,27 @@ function renderConfirmedRows(items) {
         }
 
         ${
-          canRequestLabel(item)
+          item.in_batch
+            ? `
+              <button
+                class="dashboard-issue-btn dashboard-request-label-btn"
+                type="button"
+                disabled
+                title="Waiting in your inbound batch. Remove it there with the cross to undo."
+              >
+                📦 In batch
+              </button>
+            `
+            : canRequestLabel(item)
             ? `
               <button
                 class="dashboard-issue-btn dashboard-request-label-btn"
                 type="button"
                 data-request-label-id="${escapeHtml(item.order_record_id || "")}"
                 data-member-wtb-record-id="${escapeHtml(item.member_wtb_record_id || "")}"
+                ${item.add_to_batch ? 'data-add-to-batch="1" title="This pair goes to our warehouse first, in your inbound batch"' : ""}
               >
-                Request Label
+                ${item.add_to_batch ? "+ Add to batch" : "Request Label"}
               </button>
             `
             : ""
@@ -6603,16 +6688,45 @@ dashboardTableBody.addEventListener("click", async (event) => {
   
       await loadDashboardData();
       await loadDashboardCounts();
+      window.refreshInboundBatch?.();
     } catch (err) {
       showAlert(err.message || "Failed to request label");
       requestLabelButton.disabled = false;
-      requestLabelButton.textContent = "REQUEST LABEL";
+      requestLabelButton.textContent = requestLabelButton.dataset.addToBatch ? "+ ADD TO BATCH" : "REQUEST LABEL";
     }
   
     return;
   }
 
+  const readyViewButton = event.target.closest("[data-ready-view]");
+
+  if (readyViewButton) {
+    readyPackedView = readyViewButton.dataset.readyView === "packed" ? "packed" : "unpacked";
+    renderReadyToShipView();
+    return;
+  }
+
   if (labelButton) {
+    const unitIds = (labelButton.dataset.unitIds || "").split(",").filter(Boolean);
+
+    if (unitIds.length) {
+      fetch("/api/dashboard/label-printed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seller_record_id: dashboardSeller.id, unit_ids: unitIds })
+      }).catch(() => {});
+
+      // Moves to Packed straight away; the server keeps it there.
+      for (const item of readyLastItems) {
+        if (unitIds.includes(item.id)) item.packed = true;
+        for (const pair of item.parcel_pairs || []) {
+          if (unitIds.includes(pair.id)) pair.packed = true;
+        }
+      }
+
+      setTimeout(renderReadyToShipView, 0);
+    }
+
     pendingLabelUrl = labelButton.dataset.labelUrl || "";
     labelInstructionsModal?.classList.remove("hidden");
     return;

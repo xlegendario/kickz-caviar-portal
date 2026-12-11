@@ -30545,6 +30545,76 @@ async function refreshConsignmentStockLevel(sku, size) {
   return data;
 }
 
+/*
+ * NEW - where a confirmed sale is going, for its button.
+ *
+ * Domi (11-12-2026) pressed Request Label, the pair went into his inbound
+ * batch, and the row still offered Request Label - nothing on it said the
+ * pair was already waiting for his box. So a row in the batch says "In
+ * batch" and cannot be pressed, and a row the shipping rules will send to
+ * the batch says "+ Add to batch" instead of promising a label.
+ */
+async function withBatchState(items) {
+  const ids = items.map((item) => item.order_record_id).filter(Boolean);
+  if (!ids.length) return items;
+
+  const orders = await loadOrderFieldsMap(ids);
+  const rules = shippingRules();
+
+  await Promise.all(
+    items.map(async (item) => {
+      const fields = orders.get(item.order_record_id);
+      if (!fields) return;
+
+      const inbound = displayValue(fields["Inbound Status"]);
+
+      if (inbound === INBOUND_STATUS.inBatch) {
+        item.in_batch = true;
+        return;
+      }
+
+      if (inbound || fields["Ship Direct?"] === true) return;
+
+      try {
+        const decision = await rules.routeForOrder(fields);
+        item.add_to_batch = decision.route === "via_warehouse";
+      } catch (err) {
+        console.warn(`batch state for ${item.order_record_id} failed:`, err.message);
+      }
+    })
+  );
+
+  return items;
+}
+
+/*
+ * NEW - has the seller printed this label yet?
+ *
+ * Ready to Ship splits into Unpacked and Packed, the way StockX does it:
+ * once a label was opened - the download button here, or the link in the
+ * Discord message - the pair counts as packed until the carrier picks it
+ * up. Kept on the unit, so the consignment, WTB and Quick Deal lists all
+ * read the same thing.
+ */
+async function withPackedState(items) {
+  const ids = [...new Set(items.map((item) => item.id).filter(Boolean))];
+  if (!ids.length) return items;
+
+  const units = await findRecordsByIds(INVENTORY_UNITS_TABLE, ids);
+  const printed = new Map(
+    units
+      .filter((unit) => unit.fields?.["Label Printed At"])
+      .map((unit) => [unit.id, unit.fields["Label Printed At"]])
+  );
+
+  for (const item of items) {
+    item.packed = printed.has(item.id);
+    item.printed_at = printed.get(item.id) || "";
+  }
+
+  return items;
+}
+
 async function loadOrderFieldsMap(orderRecordIds) {
   const uniqueIds = [...new Set(orderRecordIds)].filter(Boolean);
   const orderMap = new Map();
@@ -36056,7 +36126,7 @@ app.get("/api/dashboard/wtb-confirmed", async (req, res) => {
     // block A picks it up there via the linked Inventory Unit.
     // Member WTB rows were already excluded from block B explicitly.
     
-    const sortedItems = sortDashboardItemsNewestFirst(items);
+    const sortedItems = await withBatchState(sortDashboardItemsNewestFirst(items));
 
     res.json({
       count: sortedItems.length,
@@ -36562,6 +36632,68 @@ app.get("/api/dashboard/inbound-batch", async (req, res) => {
   }
 });
 
+/*
+ * NEW - the seller opened a label: these pairs are packed.
+ *
+ * Only the seller's own units, and only the first time: the moment it was
+ * printed is what counts, a second download changes nothing.
+ */
+app.post("/api/dashboard/label-printed", async (req, res) => {
+  try {
+    const sellerRecordId = asText(req.body?.seller_record_id);
+    const unitIds = [...new Set((req.body?.unit_ids || []).map(asText).filter(Boolean))].slice(0, 50);
+
+    if (!sellerRecordId) return res.status(400).json({ error: "Missing seller_record_id" });
+    if (!unitIds.length) return res.json({ ok: true, marked: 0 });
+
+    const units = await findRecordsByIds(INVENTORY_UNITS_TABLE, unitIds);
+    const now = new Date().toISOString();
+
+    const updates = units
+      .filter((unit) => linkedRecordIncludes(unit.fields?.["Seller ID"], sellerRecordId))
+      .filter((unit) => !unit.fields?.["Label Printed At"])
+      .map((unit) => ({ id: unit.id, fields: { "Label Printed At": now } }));
+
+    for (let i = 0; i < updates.length; i += 10) {
+      await airtable(INVENTORY_UNITS_TABLE).update(updates.slice(i, i + 10));
+    }
+
+    res.json({ ok: true, marked: updates.length });
+  } catch (err) {
+    console.error("label-printed failed:", err);
+    res.status(500).json({ error: "Failed to mark label printed", details: err.message });
+  }
+});
+
+/*
+ * NEW - take a pair out of the inbound batch before it is in a box.
+ *
+ * The order goes back to Confirmed with its button. Only a pair of this
+ * seller's that is waiting for a box; one with a box label is on its way.
+ */
+app.post("/api/dashboard/inbound-batch/remove", async (req, res) => {
+  try {
+    const sellerRecordId = asText(req.body?.seller_record_id);
+    const orderRecordId = asText(req.body?.order_record_id);
+
+    if (!sellerRecordId || !orderRecordId) {
+      return res.status(400).json({ error: "Missing seller_record_id or order_record_id" });
+    }
+
+    const { rows } = await inboundBatchOrdersFor(sellerRecordId);
+    const row = rows.find((r) => r.id === orderRecordId && !asText(r.fields["Inbound Batch"]));
+
+    if (!row) return res.status(404).json({ error: "This pair is not waiting in your batch" });
+
+    await airtable(ORDERS_TABLE).update(orderRecordId, { "Inbound Status": null });
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("inbound-batch remove failed:", err);
+    res.status(500).json({ error: "Failed to remove the pair from the batch", details: err.message });
+  }
+});
+
 app.post("/api/dashboard/inbound-batch/ship", async (req, res) => {
   try {
     const sellerRecordId = asText(req.body?.seller_record_id);
@@ -36950,7 +37082,7 @@ app.get("/api/dashboard/wtb-ready-to-ship", async (req, res) => {
       };
     });
 
-    const sortedItems = sortDashboardItemsNewestFirst(items);
+    const sortedItems = await withPackedState(sortDashboardItemsNewestFirst(items));
 
     res.json({
       count: sortedItems.length,
@@ -37852,7 +37984,7 @@ app.get("/api/dashboard/quick-confirmed", async (req, res) => {
       };
     });
 
-    const sortedItems = sortDashboardItemsNewestFirst(items);
+    const sortedItems = await withBatchState(sortDashboardItemsNewestFirst(items));
 
     res.json({
       count: sortedItems.length,
@@ -38131,7 +38263,7 @@ app.get("/api/dashboard/quick-ready-to-ship", async (req, res) => {
       };
     });
 
-    const sortedItems = sortDashboardItemsNewestFirst(items);
+    const sortedItems = await withPackedState(sortDashboardItemsNewestFirst(items));
 
     res.json({
       count: sortedItems.length,
@@ -42590,7 +42722,7 @@ app.get("/api/dashboard/consignment-confirmed", async (req, res) => {
 
     res.json({
       count: items.length,
-      items: sortDashboardItemsNewestFirst(items)
+      items: await withBatchState(sortDashboardItemsNewestFirst(items))
     });
   } catch (err) {
     console.error("Failed to load consignment confirmed:", err);
@@ -42623,7 +42755,7 @@ app.get("/api/dashboard/consignment-ready-to-ship", async (req, res) => {
     if (!sellerRecordId) return res.status(400).json({ error: "Missing seller_record_id" });
 
     const records = await loadConsignmentDashboardItemsByStatus("Ready to Ship");
-    const items = await normalizeConsignmentDashboardItems(records, sellerRecordId);
+    const items = await withPackedState(await normalizeConsignmentDashboardItems(records, sellerRecordId));
 
     res.json({ count: items.length, items });
   } catch (err) {

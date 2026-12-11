@@ -84,7 +84,9 @@
           <td><input type="checkbox" class="ib-pick" value="${esc(it.order_record_id)}" checked></td>
           <td style="white-space:nowrap">${esc(it.order_id)}</td>
           <td style="white-space:normal;word-break:break-word;max-width:420px">${esc(it.product_name)}</td>
-          <td style="white-space:nowrap">${esc(it.sku)}</td><td style="white-space:nowrap">${esc(it.size)}</td></tr>`
+          <td style="white-space:nowrap">${esc(it.sku)}</td><td style="white-space:nowrap">${esc(it.size)}</td>
+          <td><button type="button" class="ib-remove" data-order="${esc(it.order_record_id)}" title="Take this pair out of the batch"
+            style="background:none;border:none;color:inherit;font-size:16px;cursor:pointer;opacity:.7">✕</button></td></tr>`
       )
       .join("");
 
@@ -113,7 +115,7 @@
       </div>
       ${open.length ? `
         <div class="dashboard-table-wrap"><table class="dashboard-table">
-          <thead><tr><th></th><th>Order</th><th>Product</th><th>SKU</th><th>Size</th></tr></thead>
+          <thead><tr><th></th><th>Order</th><th>Product</th><th>SKU</th><th>Size</th><th></th></tr></thead>
           <tbody>${openRows}</tbody></table></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">
           <button class="dashboard-refresh-btn" type="button" id="ibShip">Ship box</button>
@@ -125,6 +127,33 @@
       btn.addEventListener("click", () => {
         const box = shipped.find((b) => b.batch === btn.dataset.batch);
         if (box) packingList(box.batch, box.items, who.name || who.seller_id || "");
+      })
+    );
+
+    el.querySelectorAll(".ib-remove").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        if (!confirm("Take this pair out of the batch? It goes back to Confirmed.")) return;
+        btn.disabled = true;
+
+        try {
+          const res = await fetch("/api/dashboard/inbound-batch/remove", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ seller_record_id: who.id, order_record_id: btn.dataset.order })
+          });
+          const out = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            alert(out.error || "Could not remove this pair.");
+            btn.disabled = false;
+            return;
+          }
+          await render();
+          if (typeof loadDashboardData === "function") await loadDashboardData();
+          if (typeof loadDashboardCounts === "function") await loadDashboardCounts();
+        } catch {
+          alert("Network error, please try again.");
+          btn.disabled = false;
+        }
       })
     );
 
