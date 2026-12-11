@@ -85,3 +85,16 @@ test("the country decides: a new Hungarian seller cannot post a store's UPS labe
   assert.equal((await rules.routeForOrder({ ...base, Client: ["recMadonnina"] })).route, "via_warehouse");
   assert.deepEqual((await rules.routeForOrder({ ...base, Client: ["recGenky"] })).carriers, ["DPD"]);
 });
+
+test("the seller who has the order counts, not a stale lowest offer", async () => {
+  const { belongsToSeller, orderSupplier } = await import("../lib/shippingRules.js");
+  const fields = {
+    "Final Offer Seller ID": ["SE-00035", "SE-00569"],
+    "Claimed Seller ID": ["recBas"],
+    "Linked Seller ID": ["recBas"]
+  };
+  assert.deepEqual(orderSupplier(fields), { recordId: "recBas", sellerId: "" });
+  assert.equal(belongsToSeller(fields, { recordId: "recDomi", sellerId: "SE-00035" }), false);
+  assert.equal(belongsToSeller(fields, { recordId: "recBas", sellerId: "SE-00569" }), true);
+  assert.equal(belongsToSeller({ "Final Offer Seller ID": ["SE-00035"] }, { recordId: "recDomi", sellerId: "SE-00035" }), true);
+});
