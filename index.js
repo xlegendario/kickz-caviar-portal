@@ -36558,13 +36558,12 @@ app.post("/api/dashboard/inbound-batch/ship", async (req, res) => {
   try {
     const sellerRecordId = asText(req.body?.seller_record_id);
     const picked = [...new Set((req.body?.order_record_ids || []).map(asText).filter(Boolean))];
-    const weightKg = Number(req.body?.weight_kg);
+    // The seller does not weigh the box: 2 kg a pair is on the safe side.
+    const weightKg = Math.min(30, picked.length * 2);
 
     if (!sellerRecordId) return res.status(400).json({ error: "Missing seller_record_id" });
     if (!picked.length) return res.status(400).json({ error: "Tick at least one pair for this box" });
-    if (!(weightKg > 0 && weightKg <= 30)) {
-      return res.status(400).json({ error: "Give the weight of the box in kg (up to 30)" });
-    }
+    if (picked.length > 15) return res.status(400).json({ error: "At most 15 pairs in one box" });
 
     const { seller, rows } = await inboundBatchOrdersFor(sellerRecordId);
 

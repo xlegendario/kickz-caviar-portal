@@ -3,7 +3,7 @@
  *
  * Pairs that have to come to our warehouse first (shipping rules: the
  * consignor cannot post the buyer's label) wait here instead of getting a
- * label each. The consignor ticks what goes in one box, gives the weight,
+ * label each. The consignor ticks what goes in one box (2 kg a pair is assumed),
  * and gets one return label with his own address as the sender plus a
  * packing list to put in the box. Shown only when there is something in it.
  */
@@ -106,7 +106,7 @@
         <div>
           <h2>📦 Inbound batch</h2>
           <p>These pairs go to our warehouse first, all together in ONE box with ONE label.
-          Tick the pairs that go in this box, fill in the weight and press Ship box.
+          Tick the pairs that go in this box and press Ship box.
           You get a UPS return label with your own address as sender, and a packing list to put in the box.</p>
         </div>
       </div>
@@ -115,7 +115,6 @@
           <thead><tr><th></th><th>Order</th><th>Product</th><th>SKU</th><th>Size</th><th>Sold on</th></tr></thead>
           <tbody>${openRows}</tbody></table></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">
-          <label>Box weight (kg) <input id="ibWeight" type="number" min="0.5" max="30" step="0.5" value="${Math.max(2, Math.ceil(open.length * 1.5))}" style="width:80px"></label>
           <button class="dashboard-refresh-btn" type="button" id="ibShip">Ship box</button>
           <span id="ibMsg" style="font-size:13px"></span>
         </div>` : `<p style="opacity:.8">Nothing waiting to be shipped.</p>`}
@@ -132,7 +131,6 @@
 
     ship?.addEventListener("click", async () => {
       const ids = [...el.querySelectorAll(".ib-pick:checked")].map((c) => c.value);
-      const weight = Number(el.querySelector("#ibWeight").value);
       const msg = el.querySelector("#ibMsg");
 
       if (!ids.length) return (msg.textContent = "Tick at least one pair.");
@@ -145,7 +143,7 @@
         const res = await fetch("/api/dashboard/inbound-batch/ship", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ seller_record_id: who.id, order_record_ids: ids, weight_kg: weight })
+          body: JSON.stringify({ seller_record_id: who.id, order_record_ids: ids })
         });
         const out = await res.json().catch(() => ({}));
 
