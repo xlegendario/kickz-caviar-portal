@@ -35961,6 +35961,7 @@ app.get("/api/dashboard/wtb-confirmed", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           LEFT({Item ID} & '', 4) = 'OUT-',
           {Type} = 'Custom',
           OR(
@@ -36749,6 +36750,7 @@ app.get("/api/dashboard/wtb-label-requested", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           LEFT({Item ID} & '', 4) = 'OUT-',
           {Type} = 'Custom',
           OR(
@@ -36863,6 +36865,7 @@ app.get("/api/dashboard/wtb-ready-to-ship", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           LEFT({Item ID} & '', 4) = 'OUT-',
           {Type} = 'Custom',
           OR(
@@ -36991,6 +36994,7 @@ app.get("/api/dashboard/wtb-shipped", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           LEFT({Item ID} & '', 4) = 'OUT-',
           {Type} = 'Custom',
           OR(
@@ -37751,6 +37755,7 @@ app.get("/api/dashboard/quick-confirmed", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           LEFT({Item ID} & '', 4) = 'OUT-',
           {Type} = 'Custom',
           OR({Fulfillment Status (UOL)} = 'Allocated', {Fulfillment Status (MWTB)} = 'Allocated')
@@ -37887,6 +37892,7 @@ app.get("/api/dashboard/quick-label-requested", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           LEFT({Item ID} & '', 4) = 'OUT-',
           {Type} = 'Custom',
           OR({Fulfillment Status (UOL)} = 'Requested Label', {Fulfillment Status (MWTB)} = 'Requested Label')
@@ -38021,6 +38027,7 @@ app.get("/api/dashboard/quick-ready-to-ship", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           LEFT({Item ID} & '', 4) = 'OUT-',
           {Type} = 'Custom',
           OR({Fulfillment Status (UOL)} = 'Ready to Ship', {Fulfillment Status (MWTB)} = 'Ready to Ship')
@@ -38165,6 +38172,7 @@ app.get("/api/dashboard/quick-shipped", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           LEFT({Item ID} & '', 4) = 'OUT-',
           {Type} = 'Custom',
           {Shipping Status} = 'Shipped'
@@ -41022,14 +41030,16 @@ app.get("/api/dashboard/counts", async (req, res) => {
       {Type} = 'Custom',
       {Seller ID (Lookup)} = '${escapeFormulaValue(sellerCode)}',
       OR(
-        {Fulfillment Status (UOL)} = 'Allocated',
-        {Fulfillment Status (UOL)} = 'Requested Label',
-        {Fulfillment Status (UOL)} = 'Ready to Ship',
-        {Fulfillment Status (MWTB)} = 'Allocated',
-        {Fulfillment Status (MWTB)} = 'Requested Label',
-        {Fulfillment Status (MWTB)} = 'Ready to Ship',
-        {Shipping Status} = 'Shipped',
-        {Shipping Status (MWTB)} = 'Shipped',
+        AND(NOT({Own Stock?}), OR(
+          {Fulfillment Status (UOL)} = 'Allocated',
+          {Fulfillment Status (UOL)} = 'Requested Label',
+          {Fulfillment Status (UOL)} = 'Ready to Ship',
+          {Fulfillment Status (MWTB)} = 'Allocated',
+          {Fulfillment Status (MWTB)} = 'Requested Label',
+          {Fulfillment Status (MWTB)} = 'Ready to Ship',
+          {Shipping Status} = 'Shipped',
+          {Shipping Status (MWTB)} = 'Shipped'
+        )),
         AND(
           OR({Shipping Status} = 'Delivered', {Shipping Status (MWTB)} = 'Delivered'),
           {Payment Status} = 'To Pay'
@@ -41145,14 +41155,16 @@ app.get("/api/dashboard/counts", async (req, res) => {
           {Seller ID (Lookup)} = '${escapeFormulaValue(sellerCode)}',
           OR(
             AND(${ARRIVED_AT_WAREHOUSE_FORMULA}, {Payment Status} = 'To Pay'),
-            {Fulfillment Status (UOL)} = 'Allocated',
-            {Fulfillment Status (MWTB)} = 'Allocated',
-            {Fulfillment Status (UOL)} = 'Requested Label',
-            {Fulfillment Status (MWTB)} = 'Requested Label',
-            {Fulfillment Status (UOL)} = 'Ready to Ship',
-            {Fulfillment Status (MWTB)} = 'Ready to Ship',
-            {Shipping Status} = 'Shipped',
-            {Shipping Status (MWTB)} = 'Shipped',
+            AND(NOT({Own Stock?}), OR(
+              {Fulfillment Status (UOL)} = 'Allocated',
+              {Fulfillment Status (MWTB)} = 'Allocated',
+              {Fulfillment Status (UOL)} = 'Requested Label',
+              {Fulfillment Status (MWTB)} = 'Requested Label',
+              {Fulfillment Status (UOL)} = 'Ready to Ship',
+              {Fulfillment Status (MWTB)} = 'Ready to Ship',
+              {Shipping Status} = 'Shipped',
+              {Shipping Status (MWTB)} = 'Shipped'
+            )),
             AND(
               OR({Shipping Status} = 'Delivered', {Shipping Status (MWTB)} = 'Delivered'),
               {Payment Status} = 'To Pay'
@@ -41899,6 +41911,7 @@ async function loadConsignmentDashboardItemsByStatus(status) {
         "Purchase Date"
       ],
       filterByFormula: `AND(
+        NOT({Own Stock?}),
         {Type} = 'Consignment',
         NOT(${ARRIVED_AT_WAREHOUSE_FORMULA}),
         OR(
@@ -42464,6 +42477,7 @@ app.get("/api/dashboard/consignment-confirmed", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           {Type} = 'Consignment',
           NOT(${ARRIVED_AT_WAREHOUSE_FORMULA}),
           OR(
@@ -42633,6 +42647,7 @@ app.get("/api/dashboard/consignment-shipped", async (req, res) => {
           "Purchase Date"
         ],
         filterByFormula: `AND(
+          NOT({Own Stock?}),
           {Type} = 'Consignment',
           {Shipping Status} = 'Shipped',
           NOT(${ARRIVED_AT_WAREHOUSE_FORMULA})
