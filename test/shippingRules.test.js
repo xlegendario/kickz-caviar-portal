@@ -43,11 +43,11 @@ test("routeForOrder: a restricted claimer on bol goes via the warehouse, a recei
     dpdForCountry: async () => false
   });
 
-  const order = { Client: ["recBol"], "Final Offer Seller ID": "SE-00814" };
+  const order = { Client: ["recBol"], "Linked Seller ID": ["recRares"] };
 
   assert.equal((await rules.routeForOrder(order)).route, "via_warehouse");
   assert.equal((await rules.routeForOrder({ ...order, "Inbound Status": "Received" })).route, "direct");
-  assert.equal((await rules.routeForOrder({ ...order, "Final Offer Seller ID": "SE-00001" })).route, "direct");
+  assert.equal((await rules.routeForOrder({ ...order, "Linked Seller ID": ["recOwn"] })).route, "direct");
   assert.equal(
     (await rules.routeForOrder({ Client: ["recBol"], "Claimed Seller ID": ["recRares"] })).route,
     "via_warehouse"
@@ -57,9 +57,9 @@ test("routeForOrder: a restricted claimer on bol goes via the warehouse, a recei
 test("batch codes and ownership", () => {
   assert.equal(inboundBatchCode("SE-00814", new Date(Date.UTC(2026, 11, 10, 14, 32))), "IB-SE00814-1012-1432");
 
-  const fields = { "Final Offer Seller ID": ["SE-00814"], "Claimed Seller ID": [] };
+  const fields = { "Final Offer Seller ID": ["SE-00814"], "Linked Seller ID": ["recRares"], "Claimed Seller ID": [] };
 
-  assert.deepEqual(orderSupplier(fields), { recordId: "", sellerId: "SE-00814" });
+  assert.deepEqual(orderSupplier(fields), { recordId: "recRares", sellerId: "" });
   assert.equal(belongsToSeller(fields, { recordId: "recRares", sellerId: "SE-00814" }), true);
   assert.equal(belongsToSeller(fields, { recordId: "recX", sellerId: "SE-00035" }), false);
 });
@@ -80,7 +80,7 @@ test("the country decides: a new Hungarian seller cannot post a store's UPS labe
     dpdForCountry: async (c) => c === "HU"
   });
 
-  const base = { "Final Offer Seller ID": "SE-00999" };
+  const base = { "Linked Seller ID": ["recNewHu"] };
 
   assert.equal((await rules.routeForOrder({ ...base, Client: ["recMadonnina"] })).route, "via_warehouse");
   assert.deepEqual((await rules.routeForOrder({ ...base, Client: ["recGenky"] })).carriers, ["DPD"]);
@@ -94,7 +94,9 @@ test("the seller who has the order counts, not a stale lowest offer", async () =
     "Linked Seller ID": ["recBas"]
   };
   assert.deepEqual(orderSupplier(fields), { recordId: "recBas", sellerId: "" });
+  assert.deepEqual(orderSupplier({ "Linked Seller ID": ["recMateo"], "Final Offer Seller ID": ["SE-00035"] }), { recordId: "recMateo", sellerId: "" });
   assert.equal(belongsToSeller(fields, { recordId: "recDomi", sellerId: "SE-00035" }), false);
   assert.equal(belongsToSeller(fields, { recordId: "recBas", sellerId: "SE-00569" }), true);
-  assert.equal(belongsToSeller({ "Final Offer Seller ID": ["SE-00035"] }, { recordId: "recDomi", sellerId: "SE-00035" }), true);
+  assert.equal(belongsToSeller({ "Final Offer Seller ID": ["SE-00035"] }, { recordId: "recDomi", sellerId: "SE-00035" }), false);
+  assert.equal(belongsToSeller({ "Linked Seller ID": ["recDomi"], "Claimed Seller ID": ["recBas"] }, { recordId: "recDomi", sellerId: "SE-00035" }), true);
 });
