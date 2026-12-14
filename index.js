@@ -25054,6 +25054,9 @@ app.post("/api/counter-offers/create-fresh-round", async (req, res) => {
   }
 });
 
+// Seller Offers whose consignor a store accept is asking right now.
+const storeAcceptAsking = new Set();
+
 app.post("/api/counter-offers/:id/store-accept", async (req, res) => {
   try {
     const secret = asText(req.headers["x-kc-secret"]);
@@ -25176,7 +25179,18 @@ app.post("/api/counter-offers/:id/store-accept", async (req, res) => {
           // "Offer Sent?": false and disables the buttons, so the store's
           // Accept stays clickable while we wait on the consignor. A second
           // click must not send him a second Confirmation embed.
-          if (asText(sellerOfferForGuard.fields?.["Consignment Confirm Message ID"])) {
+          /*
+           * The field alone is not enough: it is written only after his API
+           * or Discord has answered, a second or two later. Two accepts that
+           * land inside that window both read it empty and both ask - on
+           * 14-12-2026 three SNEAKEREGEER orders reached Pearl twice each
+           * (#160-#165), 0.2 to 2 seconds apart. So the ask is also claimed
+           * here, in memory, before anything is awaited.
+           */
+          if (
+            storeAcceptAsking.has(sellerOfferRecordIdForGuard) ||
+            asText(sellerOfferForGuard.fields?.["Consignment Confirm Message ID"])
+          ) {
             console.log(
               `⏸️ Store accept on ${linkedOrderId}: consignor was already asked ` +
                 `(Seller Offer ${sellerOfferRecordIdForGuard}) — not asking twice.`
@@ -25189,6 +25203,11 @@ app.post("/api/counter-offers/:id/store-accept", async (req, res) => {
               seller_offer_record_id: sellerOfferRecordIdForGuard
             });
           }
+
+          storeAcceptAsking.add(sellerOfferRecordIdForGuard);
+          // Long enough for the message id to be on the offer; after that
+          // the field above is the guard again.
+          setTimeout(() => storeAcceptAsking.delete(sellerOfferRecordIdForGuard), 120000).unref?.();
 
           if (inventoryRowForGuard) {
             const consignorForGuard = await airtable(SELLERS_TABLE)
