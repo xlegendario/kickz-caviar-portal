@@ -5440,7 +5440,8 @@ async function pollPearlRequests() {
     .from("pearl_requests")
     .select(
       "request_id, seller_offer_record_id, consignment_offer_id, " +
-        "sku, size, status, channel_id, message_id"
+        "sku, size, status, channel_id, message_id, " +
+        "order_record_id, member_wtb_record_id, price"
     )
     .eq("status", "pending")
     .limit(100);
@@ -5521,9 +5522,66 @@ async function pollPearlRequests() {
       .eq("request_id", row.request_id);
 
     console.log(`Pearl request ${row.request_id}: ${status}${answer.reply ? " - " + answer.reply : ""}`);
+
+    if (status === "expired") await retryExpiredPearlRequest(row);
   }
 
   return { ok: true, checked: data.length, handled };
+}
+
+/*
+ * A request nobody answered is put to him once more.
+ *
+ * Expired is not a no. Of 25 requests between 06-12 and 13-12-2026 five ran
+ * out unanswered, and the two that were sent again by hand (#139, #145) were
+ * both confirmed. Until now only a pair refused before it went out came back
+ * on the retry list, so every expiry needed somebody to notice it.
+ *
+ * It goes on the same list, so the same checks decide: the order still
+ * waiting, the pair back on his shelf, his price still within what the sale
+ * was priced on. Once per pair per order - a second silence is an answer.
+ */
+async function retryExpiredPearlRequest(row) {
+  const order = asText(row.order_record_id);
+  const wtb = asText(row.member_wtb_record_id);
+
+  if (!asText(row.seller_offer_record_id) || (!order && !wtb)) return;
+
+  try {
+    const { data: before } = await supabase
+      .from("supplier_retries")
+      .select("id")
+      .eq("reason", "expired")
+      .eq("sku", asText(row.sku).toUpperCase())
+      .eq("size", asText(row.size))
+      .eq(order ? "order_record_id" : "member_wtb_record_id", order || wtb)
+      .limit(1);
+
+    if (before?.length) {
+      console.log(`Pearl request ${row.request_id}: expired again, not retried a second time.`);
+      return;
+    }
+
+    const offer = await airtable(SELLER_OFFERS_TABLE).find(row.seller_offer_record_id).catch(() => null);
+    const of = offer?.fields || {};
+    const first = (value) => asText(Array.isArray(value) ? value[0] : value);
+    const sellerRecordId = firstLinkedRecordId(of["Seller ID"]);
+
+    if (!sellerRecordId) return;
+
+    await rememberSupplierRetry({
+      seller: { seller_record_id: sellerRecordId, seller_id: first(of["Seller ID (Lookup)"]) },
+      offer: { order_id: first(of["Order ID"]) },
+      sku: row.sku,
+      size: row.size,
+      orderRecordId: order,
+      memberWtbRecordId: wtb,
+      ourOffer: Number(row.price),
+      reason: "expired"
+    });
+  } catch (err) {
+    console.error(`Pearl request ${row.request_id}: expiry not put on the retry list:`, err.message);
+  }
 }
 
 /*
