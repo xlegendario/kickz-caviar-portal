@@ -94,7 +94,7 @@
       .map(
         (box) => `<div style="border:1px solid rgba(127,127,127,.35);border-radius:10px;padding:10px 12px;margin-top:10px">
           <strong>${esc(box.batch)}</strong> &middot; ${box.items.length} pair(s) &middot; ${esc(box.status || "")}
-          ${box.tracking_number ? `&middot; tracking ${esc(box.tracking_number)}` : ""}
+          ${box.tracking_number && box.tracking_number !== box.batch ? `&middot; tracking ${esc(box.tracking_number)}` : ""}
           <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap">
             ${box.label_url ? `<a class="dashboard-refresh-btn" href="${esc(box.label_url)}" target="_blank" rel="noopener">Download label</a>` : ""}
             <button class="dashboard-refresh-btn ib-print" type="button" data-batch="${esc(box.batch)}">Packing list</button>
@@ -110,10 +110,11 @@
           <h2>📦 Inbound batch</h2>
           <p>These pairs go to our warehouse first, all together in ONE box with ONE label.
           Tick the pairs that go in this box and press Ship box.
-          You get a UPS return label with your own address as sender, and a packing list to put in the box.</p>
+          You get a UPS return label with your own address as sender, and a packing list to put in the box.
+          Pairs listed here are no longer in Confirmed or Ready To Ship.</p>
         </div>
       </div>
-      ${open.length ? `
+      ${open.length ? `<h3 style="margin-top:8px">Still to ship (${open.length})</h3>
         <div class="dashboard-table-wrap"><table class="dashboard-table">
           <thead><tr><th></th><th>Order</th><th>Product</th><th>SKU</th><th>Size</th><th></th></tr></thead>
           <tbody>${openRows}</tbody></table></div>
@@ -121,7 +122,7 @@
           <button class="dashboard-refresh-btn" type="button" id="ibShip">Ship box</button>
           <span id="ibMsg" style="font-size:13px"></span>
         </div>` : `<p style="opacity:.8">Nothing waiting to be shipped.</p>`}
-      ${shipped.length ? `<h3 style="margin-top:16px">On the way to us</h3>${boxes}` : ""}`;
+      ${shipped.length ? `<h3 style="margin-top:16px">Boxed with a label, on the way to us (${shipped.reduce((sum, box) => sum + box.items.length, 0)})</h3>${boxes}` : ""}`;
 
     el.querySelectorAll(".ib-print").forEach((btn) =>
       btn.addEventListener("click", () => {

@@ -845,7 +845,7 @@ async function loadDashboardCounts() {
     seller_id: dashboardSeller.seller_id
   });
 
-  const response = await fetch(`/api/dashboard/counts?${params.toString()}`);
+  const response = await fetch(`/api/dashboard/counts?split_inbound=1&${params.toString()}`);
   const data = await response.json();
 
   if (!response.ok) {
@@ -4866,7 +4866,7 @@ async function loadDashboardData() {
     });
   
     const response = await fetch(
-      `/api/dashboard/consignment-confirmed?${params.toString()}`
+      `/api/dashboard/consignment-confirmed?split_inbound=1&${params.toString()}`
     );
   
     const data = await response.json();
@@ -4918,7 +4918,7 @@ async function loadDashboardData() {
       consignmentStatusEndpointMap[activeTab];
   
     const response = await fetch(
-      `/api/dashboard/${endpoint}?${params.toString()}`
+      `/api/dashboard/${endpoint}?split_inbound=1&${params.toString()}`
     );
   
     const data = await response.json();
@@ -5254,7 +5254,7 @@ async function loadDashboardData() {
     });
   
     const response = await fetch(
-      `/api/dashboard/wtb-confirmed?${params.toString()}`
+      `/api/dashboard/wtb-confirmed?split_inbound=1&${params.toString()}`
     );
   
     const data = await response.json();
@@ -5344,7 +5344,7 @@ async function loadDashboardData() {
     });
   
     const response = await fetch(
-      `/api/dashboard/wtb-ready-to-ship?${params.toString()}`
+      `/api/dashboard/wtb-ready-to-ship?split_inbound=1&${params.toString()}`
     );
   
     const data = await response.json();
@@ -5526,7 +5526,7 @@ async function loadDashboardData() {
     });
   
     const response = await fetch(
-      `/api/dashboard/quick-confirmed?${params.toString()}`
+      `/api/dashboard/quick-confirmed?split_inbound=1&${params.toString()}`
     );
   
     const data = await response.json();
@@ -5610,7 +5610,7 @@ async function loadDashboardData() {
     });
   
     const response = await fetch(
-      `/api/dashboard/quick-ready-to-ship?${params.toString()}`
+      `/api/dashboard/quick-ready-to-ship?split_inbound=1&${params.toString()}`
     );
   
     const data = await response.json();

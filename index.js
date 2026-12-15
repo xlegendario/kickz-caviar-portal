@@ -2603,8 +2603,10 @@ async function confirmConsignmentSellerOffer(sellerOfferRecordId, agreed = null)
     just this one. "already_confirmed" is a reason the callers already
     render as "This match was already confirmed."
   */
-  if (firstLinkedRecordId(orderFields["Linked Inventory Unit"])) {
-    return { ok: false, reason: "already_confirmed" };
+  const filledUnitId = firstLinkedRecordId(orderFields["Linked Inventory Unit"]);
+
+  if (filledUnitId) {
+    return { ok: false, reason: await filledReason(filledUnitId, f["Seller ID"]) };
   }
 
   /*
@@ -14136,7 +14138,9 @@ function consignmentInteractionHandler(client) {
 
         if (!result.ok) {
           const message =
-            result.reason === "already_confirmed"
+            result.reason === "filled_by_other"
+              ? "❌ This order was matched with another seller. Please do not ship this pair for it."
+              : result.reason === "already_confirmed"
               ? "✅ This match was already confirmed."
               : result.reason === "out_of_stock"
                 ? "❌ This stock is no longer available."
@@ -36203,7 +36207,7 @@ app.get("/api/dashboard/wtb-confirmed", async (req, res) => {
     // block A picks it up there via the linked Inventory Unit.
     // Member WTB rows were already excluded from block B explicitly.
     
-    const sortedItems = await withBatchState(sortDashboardItemsNewestFirst(items));
+    const sortedItems = await withBatchState(await withoutInbound(req, sortDashboardItemsNewestFirst(items)));
 
     res.json({
       count: sortedItems.length,
@@ -36646,7 +36650,7 @@ async function inboundBatchOrdersFor(sellerRecordId) {
   const rows = await airtable(ORDERS_TABLE)
     .select({
       fields: INBOUND_BATCH_FIELDS,
-      filterByFormula: `OR({Inbound Status} = '${INBOUND_STATUS.inBatch}', AND({Inbound Batch} != '', {Inbound Status} != '${INBOUND_STATUS.received}'))`
+      filterByFormula: `OR({Inbound Status} = '${INBOUND_STATUS.inBatch}', AND(OR({Inbound Batch} != '', {Inbound Tracking Number} != ''), {Inbound Status} != '${INBOUND_STATUS.received}'))`
     })
     .all();
 
@@ -36655,10 +36659,42 @@ async function inboundBatchOrdersFor(sellerRecordId) {
     rows: rows.filter(
       (row) =>
         belongsToSeller(row.fields, who) &&
-        !["Cancelled", "Returned"].includes(asText(row.fields["Fulfillment Status"]))
+        !["Cancelled", "Returned", "Fulfilled", "Store Fulfilled"].includes(asText(row.fields["Fulfillment Status"]))
     )
   };
 }
+
+/*
+ * NEW - the orders the Inbound batch card shows, so the tabs can leave them
+ * out.
+ *
+ * Every big consignor lost track (Domi, 15-12-2026): a pair waiting for his
+ * box, or already in one, still stood in Confirmed next to the pairs he had
+ * to do something with. The card and the tabs ask the same function, so a
+ * pair is always in exactly one of the two. Only for a page that shows the
+ * card (split_inbound=1): the Lojiq portal reads these lists too and has none.
+ * If it cannot be read, everything stays in its tab.
+ */
+async function inboundOrderIdsFor(req, sellerRecordId) {
+  if (req.query.split_inbound !== "1") return new Set();
+
+  try {
+    const { rows } = await inboundBatchOrdersFor(sellerRecordId);
+    return new Set(rows.map((row) => row.id));
+  } catch (err) {
+    console.error("Could not read the inbound pairs:", err.message);
+    return new Set();
+  }
+}
+
+async function withoutInbound(req, items) {
+  const inbound = await inboundOrderIdsFor(req, asText(req.query.seller_record_id));
+  return items.filter((item) => !inbound.has(item.order_record_id));
+}
+
+// A pair sent with a single inbound label has no batch code, only a number.
+const inboundBoxOf = (row) =>
+  asText(row.fields["Inbound Batch"]) || asText(row.fields["Inbound Tracking Number"]);
 
 function inboundBatchItem(row) {
   const f = row.fields;
@@ -36681,13 +36717,13 @@ app.get("/api/dashboard/inbound-batch", async (req, res) => {
     const { rows } = await inboundBatchOrdersFor(sellerRecordId);
 
     const open = rows
-      .filter((row) => !asText(row.fields["Inbound Batch"]))
+      .filter((row) => !inboundBoxOf(row))
       .map(inboundBatchItem);
 
     const boxes = new Map();
 
-    for (const row of rows.filter((r) => asText(r.fields["Inbound Batch"]))) {
-      const code = asText(row.fields["Inbound Batch"]);
+    for (const row of rows.filter(inboundBoxOf)) {
+      const code = inboundBoxOf(row);
 
       if (!boxes.has(code)) {
         boxes.set(code, {
@@ -36758,7 +36794,7 @@ app.post("/api/dashboard/inbound-batch/remove", async (req, res) => {
     }
 
     const { rows } = await inboundBatchOrdersFor(sellerRecordId);
-    const row = rows.find((r) => r.id === orderRecordId && !asText(r.fields["Inbound Batch"]));
+    const row = rows.find((r) => r.id === orderRecordId && !inboundBoxOf(r));
 
     if (!row) return res.status(404).json({ error: "This pair is not waiting in your batch" });
 
@@ -36785,7 +36821,7 @@ app.post("/api/dashboard/inbound-batch/ship", async (req, res) => {
     const { seller, rows } = await inboundBatchOrdersFor(sellerRecordId);
 
     const open = new Map(
-      rows.filter((row) => !asText(row.fields["Inbound Batch"])).map((row) => [row.id, row])
+      rows.filter((row) => !inboundBoxOf(row)).map((row) => [row.id, row])
     );
 
     const missing = picked.filter((id) => !open.has(id));
@@ -37159,7 +37195,7 @@ app.get("/api/dashboard/wtb-ready-to-ship", async (req, res) => {
       };
     });
 
-    const sortedItems = await withPackedState(sortDashboardItemsNewestFirst(items));
+    const sortedItems = await withPackedState(await withoutInbound(req, sortDashboardItemsNewestFirst(items)));
 
     res.json({
       count: sortedItems.length,
@@ -38061,7 +38097,7 @@ app.get("/api/dashboard/quick-confirmed", async (req, res) => {
       };
     });
 
-    const sortedItems = await withBatchState(sortDashboardItemsNewestFirst(items));
+    const sortedItems = await withBatchState(await withoutInbound(req, sortDashboardItemsNewestFirst(items)));
 
     res.json({
       count: sortedItems.length,
@@ -38340,7 +38376,7 @@ app.get("/api/dashboard/quick-ready-to-ship", async (req, res) => {
       };
     });
 
-    const sortedItems = await withPackedState(sortDashboardItemsNewestFirst(items));
+    const sortedItems = await withPackedState(await withoutInbound(req, sortDashboardItemsNewestFirst(items)));
 
     res.json({
       count: sortedItems.length,
@@ -41291,9 +41327,12 @@ app.get("/api/dashboard/counts", async (req, res) => {
     */
     wtbAcceptedRoundsPromise.catch(() => {});
 
+    // Never rejects: an unreadable set is an empty one.
+    const inboundOrderIdsPromise = inboundOrderIdsFor(req, sellerRecordId);
+
     const consignmentAcceptedPromise = airtable(SELLER_OFFERS_TABLE)
       .select({
-        fields: ["Seller ID", "Linked Inventory Unit"],
+        fields: ["Seller ID", "Linked Inventory Unit", "Linked Orders", "Member WTBs"],
         filterByFormula: `AND(
           {Consignment Inventory ID} != '',
           {Consignment Confirm Message ID} != '',
@@ -41343,7 +41382,8 @@ app.get("/api/dashboard/counts", async (req, res) => {
           "Shipping Status",
           "Shipping Status (MWTB)",
           "Payment Status",
-          "Issue Status"
+          "Issue Status",
+          "Unfulfilled Orders Log"
         ],
         filterByFormula: COUNTS_INVENTORY_FORMULA
       }),
@@ -41364,7 +41404,8 @@ app.get("/api/dashboard/counts", async (req, res) => {
           "Shipping Status",
           "Shipping Status (MWTB)",
           "Payment Status",
-          "Inbound Status (UOL)"
+          "Inbound Status (UOL)",
+          "Unfulfilled Orders Log"
         ],
         filterByFormula: `AND(
           {Type} = 'Consignment',
@@ -41463,6 +41504,12 @@ app.get("/api/dashboard/counts", async (req, res) => {
     */
     const unitStatus = (record, field) => displayValue(record.fields?.[field]);
 
+    // The tabs leave out what the Inbound batch card holds; so do the badges.
+    const inboundOrderIds = await inboundOrderIdsPromise;
+
+    const notInbound = (record) =>
+      !inboundOrderIds.has(firstLinkedRecordId(record.fields?.["Unfulfilled Orders Log"]));
+
     const unitsWhere = (predicate) => inventoryUnitsForCounts.filter(predicate);
 
     // The Quick Deals badges: this seller's units, and only the ones that did
@@ -41475,9 +41522,9 @@ app.get("/api/dashboard/counts", async (req, res) => {
           linkedRecordIsEmpty(record.fields?.["Seller Offer"])
       ).length;
 
-    const quickConfirmed = quickCount((r) => unitStatus(r, "Fulfillment Status (UOL)") === "Allocated");
+    const quickConfirmed = quickCount((r) => notInbound(r) && unitStatus(r, "Fulfillment Status (UOL)") === "Allocated");
     const quickLabelRequested = quickCount((r) => unitStatus(r, "Fulfillment Status (UOL)") === "Requested Label");
-    const quickReadyToShip = quickCount((r) => unitStatus(r, "Fulfillment Status (UOL)") === "Ready to Ship");
+    const quickReadyToShip = quickCount((r) => notInbound(r) && unitStatus(r, "Fulfillment Status (UOL)") === "Ready to Ship");
     const quickShipped = quickCount((r) => unitStatus(r, "Shipping Status") === "Shipped");
 
     const quickDelivered = quickCount(
@@ -41661,11 +41708,11 @@ app.get("/api/dashboard/counts", async (req, res) => {
       return !linkedRecordIsEmpty(f["Seller Offer"]);
     }
 
-    const wtbConfirmed = wtbConfirmedRecords.filter(isVisibleMemberWtbInventory).length;
+    const wtbConfirmed = wtbConfirmedRecords.filter(notInbound).filter(isVisibleMemberWtbInventory).length;
 
     const wtbLabelRequested = wtbLabelRequestedRecords.filter(isVisibleMemberWtbInventory).length;
 
-    const wtbReadyToShip = wtbReadyToShipRecords.filter(isVisibleMemberWtbInventory).length;
+    const wtbReadyToShip = wtbReadyToShipRecords.filter(notInbound).filter(isVisibleMemberWtbInventory).length;
 
     const wtbShipped = wtbShippedRecords.filter(isVisibleMemberWtbInventory).length;
 
@@ -41697,11 +41744,13 @@ app.get("/api/dashboard/counts", async (req, res) => {
       for the same tab is how a badge and a list start disagreeing.
     */
     const consignmentAcceptedCount = (
-      await consignmentAcceptedPromise.catch(() => [])
-    ).filter(
-      (record) =>
-        linkedRecordIncludes(record.fields?.["Seller ID"], sellerRecordId) &&
-        !firstLinkedRecordId(record.fields?.["Linked Inventory Unit"])
+      await onlyAnswerableConfirmations(
+        (await consignmentAcceptedPromise.catch(() => [])).filter(
+          (record) =>
+            linkedRecordIncludes(record.fields?.["Seller ID"], sellerRecordId) &&
+            !firstLinkedRecordId(record.fields?.["Linked Inventory Unit"])
+        )
+      )
     ).length;
 
     /*
@@ -41735,9 +41784,9 @@ app.get("/api/dashboard/counts", async (req, res) => {
         unitStatus(record, "Shipping Status (MWTB)") === value
       );
 
-    const consignmentConfirmedCount = consignmentCount((r) => consignmentStatusIs(r, "Allocated"));
+    const consignmentConfirmedCount = consignmentCount((r) => notInbound(r) && consignmentStatusIs(r, "Allocated"));
     const consignmentLabelRequestedCount = consignmentCount((r) => consignmentStatusIs(r, "Requested Label"));
-    const consignmentReadyToShipCount = consignmentCount((r) => consignmentStatusIs(r, "Ready to Ship"));
+    const consignmentReadyToShipCount = consignmentCount((r) => notInbound(r) && consignmentStatusIs(r, "Ready to Ship"));
     const consignmentShippedCount = consignmentCount((r) => consignmentShippingIs(r, "Shipped"));
 
     const consignmentDeliveredCount = consignmentCount(
@@ -42345,6 +42394,56 @@ app.post("/api/dashboard/consignment-deny", async (req, res) => {
 // question went out and the consignor has not answered. Without a tab
 // that window is invisible in the portal — only one Discord embed —
 // and an unanswered one looks exactly like a quiet week.
+/*
+ * NEW - the confirmations that can still be answered.
+ *
+ * A losing consignor's Seller Offer never gets a unit, so it read as
+ * "waiting for confirm" for ever: 64 of the 72 open ones on 15-12-2026 were
+ * orders somebody else had already filled (ORD-039495 for SE-00035). Asks the
+ * order or want-to-buy itself. One that could not be read stays visible.
+ */
+const CONFIRM_CLOSED_STATUSES = new Set(["Fulfilled", "Store Fulfilled", "Cancelled", "Returned"]);
+
+async function onlyAnswerableConfirmations(offers) {
+  const orderIdOf = (offer) => firstLinkedRecordId(offer.fields?.["Linked Orders"]);
+  const wtbIdOf = (offer) => firstLinkedRecordId(offer.fields?.["Member WTBs"]);
+
+  const [orders, wtbs] = await Promise.all([
+    findRecordsByIds(ORDERS_TABLE, [...new Set(offers.map(orderIdOf).filter(Boolean))]),
+    findRecordsByIds(MEMBER_WTBS_TABLE, [...new Set(offers.map(wtbIdOf).filter(Boolean))])
+  ]).catch((err) => {
+    console.error("Could not check which confirmations are still open:", err.message);
+    return [[], []];
+  });
+
+  const byId = new Map([...orders, ...wtbs].map((record) => [record.id, record.fields || {}]));
+
+  return offers.filter((offer) => {
+    const target = byId.get(orderIdOf(offer) || wtbIdOf(offer));
+    if (!target) return true;
+
+    return (
+      !firstLinkedRecordId(target["Linked Inventory Unit"]) &&
+      !CONFIRM_CLOSED_STATUSES.has(displayValue(target["Fulfillment Status"]))
+    );
+  });
+}
+
+/*
+ * NEW - who filled it: him, or somebody else?
+ *
+ * "This match was already confirmed" told the losing consignor that he had
+ * the sale.
+ */
+async function filledReason(unitId, sellerLink) {
+  const unit = await airtable(INVENTORY_UNITS_TABLE).find(unitId).catch(() => null);
+  const own = firstLinkedRecordId(sellerLink);
+
+  return unit && own && !linkedRecordIncludes(unit.fields?.["Seller ID"], own)
+    ? "filled_by_other"
+    : "already_confirmed";
+}
+
 app.get("/api/dashboard/consignment-accepted", async (req, res) => {
   try {
     const sellerRecordId = asText(req.query.seller_record_id);
@@ -42358,6 +42457,7 @@ app.get("/api/dashboard/consignment-accepted", async (req, res) => {
         fields: [
           "Seller ID",
           "Linked Orders",
+          "Member WTBs",
           "Order ID",
           "Member WTB ID",
           "Store Name",
@@ -42394,10 +42494,12 @@ app.get("/api/dashboard/consignment-accepted", async (req, res) => {
 
     // Link filtering in JS, never in the formula — a
     // FIND(recordId, ARRAYJOIN({Seller ID})) never matches in this base.
-    const ownOffers = offerRecords.filter(
-      (record) =>
-        linkedRecordIncludes(record.fields?.["Seller ID"], sellerRecordId) &&
-        !firstLinkedRecordId(record.fields?.["Linked Inventory Unit"])
+    const ownOffers = await onlyAnswerableConfirmations(
+      offerRecords.filter(
+        (record) =>
+          linkedRecordIncludes(record.fields?.["Seller ID"], sellerRecordId) &&
+          !firstLinkedRecordId(record.fields?.["Linked Inventory Unit"])
+      )
     );
 
     // Needed to tell a private channel from a DM: a guild message links as
@@ -42611,7 +42713,9 @@ app.post("/api/dashboard/consignment-confirm", async (req, res) => {
 
     if (!result.ok) {
       const message =
-        result.reason === "already_confirmed"
+        result.reason === "filled_by_other"
+          ? "This order was matched with another seller. Please do not ship this pair for it."
+          : result.reason === "already_confirmed"
           ? "This match was already confirmed."
           : result.reason === "out_of_stock"
             ? "This stock is no longer available."
@@ -42797,9 +42901,11 @@ app.get("/api/dashboard/consignment-confirmed", async (req, res) => {
       };
     });
 
+    const shown = await withoutInbound(req, sortDashboardItemsNewestFirst(items));
+
     res.json({
-      count: items.length,
-      items: await withBatchState(sortDashboardItemsNewestFirst(items))
+      count: shown.length,
+      items: await withBatchState(shown)
     });
   } catch (err) {
     console.error("Failed to load consignment confirmed:", err);
@@ -42832,7 +42938,9 @@ app.get("/api/dashboard/consignment-ready-to-ship", async (req, res) => {
     if (!sellerRecordId) return res.status(400).json({ error: "Missing seller_record_id" });
 
     const records = await loadConsignmentDashboardItemsByStatus("Ready to Ship");
-    const items = await withPackedState(await normalizeConsignmentDashboardItems(records, sellerRecordId));
+    const items = await withPackedState(
+      await withoutInbound(req, await normalizeConsignmentDashboardItems(records, sellerRecordId))
+    );
 
     res.json({ count: items.length, items });
   } catch (err) {
