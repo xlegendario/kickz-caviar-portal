@@ -2405,7 +2405,10 @@ async function confirmConsignmentSellerOffer(sellerOfferRecordId, agreed = null)
       .catch(() => null);
 
     if (firstLinkedRecordId(memberWtbForClaim?.fields?.["Linked Inventory Unit"])) {
-      return { ok: false, reason: "already_confirmed" };
+      return {
+        ok: false,
+        reason: await filledReason(firstLinkedRecordId(memberWtbForClaim.fields["Linked Inventory Unit"]), f["Seller ID"])
+      };
     }
 
     const MEMBER_WTB_CLAIM_TTL_MS = 2 * 60 * 1000;
@@ -2420,7 +2423,7 @@ async function confirmConsignmentSellerOffer(sellerOfferRecordId, agreed = null)
       Date.now() - wtbClaimedAt < MEMBER_WTB_CLAIM_TTL_MS;
 
     if (wtbClaimedBy && wtbClaimedBy !== sellerOfferRecordId && wtbClaimIsLive) {
-      return { ok: false, reason: "already_confirmed" };
+      return { ok: false, reason: "filled_by_other" };
     }
 
     const wtbClaimToken = `${sellerOfferRecordId}:${crypto.randomUUID()}:${Date.now()}`;
@@ -2435,11 +2438,14 @@ async function confirmConsignmentSellerOffer(sellerOfferRecordId, agreed = null)
       const reread = await airtable(MEMBER_WTBS_TABLE).find(memberWtbRecordIdForConfirm);
 
       if (asText(reread.fields?.["Consignment Claim"]) !== wtbClaimToken) {
-        return { ok: false, reason: "already_confirmed" };
+        return { ok: false, reason: claimLostReason(reread.fields?.["Consignment Claim"], sellerOfferRecordId) };
       }
 
       if (firstLinkedRecordId(reread.fields?.["Linked Inventory Unit"])) {
-        return { ok: false, reason: "already_confirmed" };
+        return {
+          ok: false,
+          reason: await filledReason(firstLinkedRecordId(reread.fields["Linked Inventory Unit"]), f["Seller ID"])
+        };
       }
     } catch (err) {
       console.error(
@@ -2645,7 +2651,7 @@ async function confirmConsignmentSellerOffer(sellerOfferRecordId, agreed = null)
     Number.isFinite(claimedAt) && Date.now() - claimedAt < CLAIM_TTL_MS;
 
   if (claimedBy && claimedBy !== sellerOfferRecordId && claimIsLive) {
-    return { ok: false, reason: "already_confirmed" };
+    return { ok: false, reason: "filled_by_other" };
   }
 
   /*
@@ -2673,11 +2679,14 @@ async function confirmConsignmentSellerOffer(sellerOfferRecordId, agreed = null)
     const reread = await airtable(ORDERS_TABLE).find(orderRecordId);
 
     if (asText(reread.fields?.["Consignment Claim"]) !== claimToken) {
-      return { ok: false, reason: "already_confirmed" };
+      return { ok: false, reason: claimLostReason(reread.fields?.["Consignment Claim"], sellerOfferRecordId) };
     }
 
     if (firstLinkedRecordId(reread.fields?.["Linked Inventory Unit"])) {
-      return { ok: false, reason: "already_confirmed" };
+      return {
+        ok: false,
+        reason: await filledReason(firstLinkedRecordId(reread.fields["Linked Inventory Unit"]), f["Seller ID"])
+      };
     }
   } catch (err) {
     claimOk = false;
@@ -42465,6 +42474,10 @@ async function onlyAnswerableConfirmations(offers) {
  * "This match was already confirmed" told the losing consignor that he had
  * the sale.
  */
+function claimLostReason(claim, sellerOfferRecordId) {
+  return asText(claim).split(":")[0] === sellerOfferRecordId ? "already_confirmed" : "filled_by_other";
+}
+
 async function filledReason(unitId, sellerLink) {
   const unit = await airtable(INVENTORY_UNITS_TABLE).find(unitId).catch(() => null);
   const own = firstLinkedRecordId(sellerLink);
