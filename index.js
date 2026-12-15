@@ -2871,14 +2871,13 @@ async function confirmConsignmentSellerOffer(sellerOfferRecordId, agreed = null)
         with. A status still waiting keeps the old behaviour, so a run where
         the engine did not fire is still rescued.
       */
-      const nowAt = asText(
-        displayValue(
-          (await airtable(ORDERS_TABLE).find(orderRecordId).catch(() => null))
-            ?.fields?.["Fulfillment Status"]
-        )
-      );
+      const nowFields =
+        (await airtable(ORDERS_TABLE).find(orderRecordId).catch(() => null))?.fields || {};
+      const nowAt = asText(displayValue(nowFields["Fulfillment Status"]));
 
-      const engineMovedIt = nowAt && !/\sProcessing$/.test(nowAt) && nowAt !== "Confirmed";
+      const engineMovedIt =
+        !!nowFields["linked_unit_price_calculated_at"] ||
+        (nowAt && !/\sProcessing$/.test(nowAt) && nowAt !== "Confirmed");
 
       if (engineMovedIt) {
         console.log(
@@ -2894,6 +2893,29 @@ async function confirmConsignmentSellerOffer(sellerOfferRecordId, agreed = null)
           `✅ SneakerAsk order ${orderRecordId} moved to Confirmed; ` +
             "calculateLinkedUnitPrice can now price the unit."
         );
+
+        /*
+          FIXED - the engine can still finish between that read and that write.
+
+          ORD-039529 (15-12-2026): priced and Allocated at 13:55:55, put back
+          to Confirmed in the same second, and Confirmed with a unit is on no
+          tab. The consignor did not see his sale until he asked for the label
+          in Discord five hours later. Priced and still on Confirmed means
+          this write came last, so the engine's answer is put back.
+        */
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+
+        const after =
+          (await airtable(ORDERS_TABLE).find(orderRecordId).catch(() => null))?.fields || {};
+
+        if (
+          after["linked_unit_price_calculated_at"] &&
+          asText(displayValue(after["Fulfillment Status"])) === "Confirmed"
+        ) {
+          await airtable(ORDERS_TABLE).update(orderRecordId, {
+            "Fulfillment Status": "Allocated"
+          });
+        }
       }
     } catch (err) {
       console.error(
@@ -41414,6 +41436,7 @@ app.get("/api/dashboard/counts", async (req, res) => {
             AND(${ARRIVED_AT_WAREHOUSE_FORMULA}, {Payment Status} = 'To Pay'),
             AND(NOT({Own Stock?}), OR(
               {Fulfillment Status (UOL)} = 'Allocated',
+              {Fulfillment Status (UOL)} = 'Confirmed',
               {Fulfillment Status (MWTB)} = 'Allocated',
               {Fulfillment Status (UOL)} = 'Requested Label',
               {Fulfillment Status (MWTB)} = 'Requested Label',
@@ -41784,7 +41807,14 @@ app.get("/api/dashboard/counts", async (req, res) => {
         unitStatus(record, "Shipping Status (MWTB)") === value
       );
 
-    const consignmentConfirmedCount = consignmentCount((r) => notInbound(r) && consignmentStatusIs(r, "Allocated"));
+    const consignmentConfirmedCount = consignmentCount(
+      (r) =>
+        notInbound(r) &&
+        // Confirmed with a unit is the same step, seconds before the engine
+        // prices it; the tab lists it too.
+        (consignmentStatusIs(r, "Allocated") ||
+          (!consignmentArrived(r) && unitStatus(r, "Fulfillment Status (UOL)") === "Confirmed"))
+    );
     const consignmentLabelRequestedCount = consignmentCount((r) => consignmentStatusIs(r, "Requested Label"));
     const consignmentReadyToShipCount = consignmentCount((r) => notInbound(r) && consignmentStatusIs(r, "Ready to Ship"));
     const consignmentShippedCount = consignmentCount((r) => consignmentShippingIs(r, "Shipped"));
@@ -42802,6 +42832,7 @@ app.get("/api/dashboard/consignment-confirmed", async (req, res) => {
           NOT(${ARRIVED_AT_WAREHOUSE_FORMULA}),
           OR(
             {Fulfillment Status (UOL)} = 'Allocated',
+            {Fulfillment Status (UOL)} = 'Confirmed',
             {Fulfillment Status (MWTB)} = 'Allocated'
           )
         )`
