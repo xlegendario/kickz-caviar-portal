@@ -10603,6 +10603,61 @@ function shippingRules() {
   return shippingRulesInstance;
 }
 
+/*
+ * Stock a store is not offered, because it would take too long to reach it.
+ *
+ * APLUG buys our consignment for its own warehouse in Lodz. A pair whose
+ * consignor cannot post our label goes to Huizen first and to Lodz after
+ * that, which is a week or more on a sale promised in days (ORD-038159:
+ * Romania, bought 9 December, still not on its way on the 16th). So such
+ * pairs are left out of what that store sees, buys and is matched with.
+ *
+ * Only for a store with its own "Ship To" address on its Merchants row. The
+ * marketplaces keep selling these pairs through the warehouse.
+ *
+ * The last answer is kept when Airtable cannot be read, so a hiccup does not
+ * put the pairs back on sale.
+ */
+const slowSuppliersByMerchant = new Map();
+const NO_SUPPLIERS = new Set();
+
+async function slowSuppliersForMerchant(merchantRecordId) {
+  if (!merchantRecordId) return NO_SUPPLIERS;
+
+  const known = slowSuppliersByMerchant.get(merchantRecordId);
+
+  if (known && Date.now() - known.at < 5 * 60 * 1000) return known.sellers;
+
+  try {
+    const merchant = await airtable(MERCHANTS_TABLE).find(merchantRecordId);
+    const sellers = asText(merchant.fields?.["Ship To Address"])
+      ? await shippingRules().suppliersNotDirect(merchant.fields)
+      : NO_SUPPLIERS;
+
+    slowSuppliersByMerchant.set(merchantRecordId, { at: Date.now(), sellers });
+
+    return sellers;
+  } catch (err) {
+    console.error(`Slow suppliers for merchant ${merchantRecordId} could not be read:`, err.message);
+
+    return known?.sellers || NO_SUPPLIERS;
+  }
+}
+
+async function slowSuppliersForBuyer(sellerRecordId) {
+  if (!sellerRecordId) return NO_SUPPLIERS;
+
+  const seller = await airtable(SELLERS_TABLE).find(sellerRecordId).catch(() => null);
+
+  return slowSuppliersForMerchant(firstLinkedRecordId(seller?.fields?.["Merchants"]));
+}
+
+function withoutSuppliers(sources, suppliers) {
+  if (!suppliers?.size) return sources || [];
+
+  return (sources || []).filter((source) => !suppliers.has(asText(source.seller_record_id)));
+}
+
 async function routeOrderToInboundBatch(orderRecordId, orderFields) {
   const status = asText(orderFields["Inbound Status"]);
   const orderId = displayValue(orderFields["Order ID"]) || orderRecordId;
@@ -14477,13 +14532,14 @@ function sellerApiSizePrices(products) {
 }
 
 async function getSellerApiCatalogRows(sellerRecordId) {
-  const [buyer, storeMargin, sources] = await Promise.all([
+  const [buyer, storeMargin, sources, hiddenSuppliers] = await Promise.all([
     getSellerApiBuyer(sellerRecordId),
     getStoreMarginForSeller(sellerRecordId),
-    getBuyingMasterSources()
+    getBuyingMasterSources(),
+    slowSuppliersForBuyer(sellerRecordId)
   ]);
   const { buyerVatRate, buyerIsDutch, hasVatId } = buyer;
-  const viewOptions = { viewerSellerRecordId: sellerRecordId, buyerVatRate, storeMargin };
+  const viewOptions = { viewerSellerRecordId: sellerRecordId, buyerVatRate, storeMargin, hiddenSuppliers };
 
   const built = getBuyingProductsCached(sources, { ...viewOptions, inventoryType: "all" });
 
@@ -14756,7 +14812,10 @@ async function placeSellerApiStoreOrder({ store, sellerRecordId, sku, sizeKey, r
 
   if (!quoted) throw buyingRequestError(409, "Out Of Stock");
 
-  const liveSources = await getLiveBuyingSources({ force: true });
+  const liveSources = withoutSuppliers(
+    await getLiveBuyingSources({ force: true }),
+    await slowSuppliersForBuyer(sellerRecordId)
+  );
   const { budget, requests, soldFrom } = sellerApiHolderRequests({
     sources: liveSources,
     sku: cleanSku,
@@ -22252,7 +22311,13 @@ app.post("/api/consignment/auto-offer/create", async (req, res) => {
         ? firstLinkedRecordId(sourceRecord?.fields?.["Buyer Seller ID"])
         : null;
 
-    const candidates = (inventoryRows || [])
+    const slowSuppliers = source.kind === "member_wtb"
+      ? await slowSuppliersForBuyer(buyerSellerRecordId)
+      : await slowSuppliersForMerchant(
+          firstLinkedRecordId((await airtable(ORDERS_TABLE).find(orderRecordId)).fields?.["Client"])
+        );
+
+    const candidates = withoutSuppliers(inventoryRows, slowSuppliers)
       .filter((row) => !refusedInventoryIds.has(row.id))
       .filter(
         (row) =>
@@ -47327,10 +47392,14 @@ async function refreshBuyingMasterCache() {
 const BUYING_PRODUCTS_IDLE_MS = 10 * 60 * 1000;
 const buyingProductsByKey = new Map();
 
-function buildBuyingProductsEntry(sources, { viewerSellerRecordId, inventoryType, buyerVatRate, storeMargin }) {
+function buildBuyingProductsEntry(
+  sources,
+  { viewerSellerRecordId, inventoryType, buyerVatRate, storeMargin, hiddenSuppliers }
+) {
+  const offered = withoutSuppliers(sources, hiddenSuppliers);
   const visibleSources = viewerSellerRecordId
-    ? sources.filter((source) => asText(source.seller_record_id) !== viewerSellerRecordId)
-    : sources;
+    ? offered.filter((source) => asText(source.seller_record_id) !== viewerSellerRecordId)
+    : offered;
 
   const full = buildBuyingProductsFromSources(visibleSources, inventoryType, buyerVatRate, storeMargin);
   let trimmed = null;
@@ -47364,7 +47433,8 @@ function getBuyingProductsCached(sources, params) {
     asText(params.viewerSellerRecordId),
     asText(params.inventoryType),
     params.buyerVatRate,
-    params.storeMargin
+    params.storeMargin,
+    [...(params.hiddenSuppliers || [])].sort()
   ]);
 
   const now = Date.now();
@@ -47469,7 +47539,8 @@ app.get("/api/buying/products", async (req, res) => {
       viewerSellerRecordId,
       inventoryType,
       buyerVatRate,
-      storeMargin
+      storeMargin,
+      hiddenSuppliers: await slowSuppliersForBuyer(viewerSellerRecordId)
     });
 
     let products = includeSources ? built.full : built.trimmed();
@@ -50295,7 +50366,10 @@ app.post("/api/buying/offers", async (req, res) => {
       });
     }
 
-    const liveSources = await getLiveBuyingSources({ force: true });
+    const liveSources = withoutSuppliers(
+      await getLiveBuyingSources({ force: true }),
+      await slowSuppliersForBuyer(sellerRecordId)
+    );
 
     const matchingSources = (liveSources || []).filter((source) => {
       const sourceSku = normalizeSku(source.sku);
@@ -51348,7 +51422,10 @@ async function createBuyingRequest({
       throw buyingRequestError(400, "Missing buyer, SKU or size");
     }
 
-    const liveSources = await getLiveBuyingSources({ force: true });
+    const liveSources = withoutSuppliers(
+      await getLiveBuyingSources({ force: true }),
+      await slowSuppliersForBuyer(sellerRecordId)
+    );
 
     const {
       selectedSource,

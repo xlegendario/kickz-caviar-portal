@@ -100,3 +100,29 @@ test("the seller who has the order counts, not a stale lowest offer", async () =
   assert.equal(belongsToSeller({ "Final Offer Seller ID": ["SE-00035"] }, { recordId: "recDomi", sellerId: "SE-00035" }), false);
   assert.equal(belongsToSeller({ "Linked Seller ID": ["recDomi"], "Claimed Seller ID": ["recBas"] }, { recordId: "recDomi", sellerId: "SE-00035" }), true);
 });
+
+test("suppliersNotDirect: who has to go through the warehouse for a store we label for", async () => {
+  const rules = createShippingRules({
+    airtable: fakeAirtable({
+      sellers: [
+        { id: "recRares", fields: { "Seller ID": "SE-00814", "Country Code": "RO" } },
+        { id: "recDomi", fields: { "Seller ID": "SE-00035", "Country Code": "HU" } },
+        { id: "recJiri", fields: { "Seller ID": "SE-00835", "Country Code": "CZ" } }
+      ],
+      merchants: {},
+      countries: [
+        { fields: { "Country Code": "RO", "UPS Own Sender Only?": true, "DPD Own Sender Only?": true } },
+        { fields: { "Country Code": "HU", "UPS Own Sender Only?": true } },
+        { fields: { "Country Code": "CZ", "UPS Own Sender Only?": true } }
+      ]
+    }),
+    sellersTable: "Sellers",
+    merchantsTable: "Merchants",
+    routingTable: "Routing",
+    dpdForCountry: async (country) => country === "HU"
+  });
+
+  // DPD reaches Hungary, so Domi stays; the other two do not.
+  const hidden = await rules.suppliersNotDirect({ "Label Made By": "Us", "Via Warehouse Allowed?": true });
+  assert.deepEqual([...hidden].sort(), ["recJiri", "recRares"]);
+});
