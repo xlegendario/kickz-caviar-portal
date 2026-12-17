@@ -8790,7 +8790,8 @@ async function createConsignmentDealChannelForDmSeller({
   offer,
   inventoryUnitRecordId,
   labelRequest = true,
-  closingLine = ""
+  closingLine = "",
+  toBatch = false
 }) {
   await initKickzDealDiscord();
 
@@ -8962,7 +8963,7 @@ async function createConsignmentDealChannelForDmSeller({
               {
                 type: 2,
                 style: 3,
-                label: "Request Label",
+                label: toBatch ? "+ Add to Batch" : "Request Label",
                 custom_id: `request_consignment_label:${offer.order_record_id}:${inventoryUnitRecordId || ""}`
               }
             ]
@@ -9023,7 +9024,20 @@ async function notifySellerDealChannelCreatedDM({ seller, channelId }) {
  * update that was delivered.
  */
 async function sendConsignmentDealUpdateDiscordMessage(args) {
-  const sent = await deliverConsignmentDealUpdateDiscordMessage(args);
+  /*
+   * NEW - the embed says where the pair goes before he presses anything.
+   *
+   * A consignor who only uses Discord pressed Request Label, the pair went
+   * into his inbound batch, and all that told him so was a line that
+   * disappeared. The rules are the ones the button itself runs on.
+   */
+  const toBatch =
+    args?.labelRequest !== false && (await orderGoesToBatch(args?.offer?.order_record_id));
+  const sent = await deliverConsignmentDealUpdateDiscordMessage({
+    ...args,
+    toBatch,
+    closingLine: toBatch ? BATCH_CLOSING_LINE : args?.closingLine
+  });
 
   await rememberConsignmentDealMessage(args?.offer?.order_record_id, sent);
 
@@ -9035,7 +9049,8 @@ async function deliverConsignmentDealUpdateDiscordMessage({
   offer,
   inventoryUnitRecordId,
   labelRequest = true,
-  closingLine = ""
+  closingLine = "",
+  toBatch = false
 }) {
   const wasOfferDeliveredByDm = offer.discord_delivery_type === "dm";
 
@@ -9051,7 +9066,8 @@ async function deliverConsignmentDealUpdateDiscordMessage({
       offer,
       inventoryUnitRecordId,
       labelRequest,
-      closingLine
+      closingLine,
+      toBatch
     });
 
     await notifySellerDealChannelCreatedDM({
@@ -9155,7 +9171,7 @@ async function deliverConsignmentDealUpdateDiscordMessage({
                 {
                   type: 2,
                   style: 3,
-                  label: "Request Label",
+                  label: toBatch ? "+ Add to Batch" : "Request Label",
                   custom_id: `request_consignment_label:${offer.order_record_id}:${inventoryUnitRecordId || ""}`
                 }
               ]
@@ -9208,7 +9224,7 @@ async function deliverConsignmentDealUpdateDiscordMessage({
               {
                 type: 2,
                 style: 3,
-                label: "Request Label",
+                label: toBatch ? "+ Add to Batch" : "Request Label",
                 custom_id: `request_consignment_label:${offer.order_record_id}:${inventoryUnitRecordId || ""}`
               }
             ]
@@ -10960,14 +10976,24 @@ async function parcelSiblingsForOrder(orderRecordId) {
  * states rather than three different buttons.
  */
 function consignmentLabelButtonRow({ orderRecordId, inventoryUnitRecordId = "", state }) {
-  if (state === "request") {
+  if (state === "batched") {
+    return {
+      type: 1,
+      components: [
+        { type: 2, style: 2, label: "Added to Batch", custom_id: "label_requested_disabled", disabled: true },
+        { type: 2, style: 5, label: "Open Dashboard", url: portalUrl("/dashboard") }
+      ]
+    };
+  }
+
+  if (state === "request" || state === "add_to_batch") {
     return {
       type: 1,
       components: [
         {
           type: 2,
           style: 3,
-          label: "Request Label",
+          label: state === "add_to_batch" ? "+ Add to Batch" : "Request Label",
           custom_id: `request_consignment_label:${orderRecordId}:${inventoryUnitRecordId}`
         }
       ]
@@ -10989,6 +11015,52 @@ function consignmentLabelButtonRow({ orderRecordId, inventoryUnitRecordId = "", 
       }
     ]
   };
+}
+
+/*
+ * NEW - what a deal embed says above it once the button was pressed, here or
+ * on the dashboard. It stays there, so someone who only reads Discord always
+ * sees what happened and whether there is something left for him to do.
+ */
+const BATCH_CLOSING_LINE =
+  "This pair ships to our warehouse first. Press + Add to Batch below, then open your dashboard, " +
+  "Inbound batch, and make one label for all the pairs you put in the box.";
+
+const LABEL_NOTES = {
+  batched:
+    "📦 **Added to your inbound batch.** You will not get a separate label for this pair. " +
+    "Open your dashboard, Inbound batch, and make one label there for all the pairs you put in the box.",
+  requested:
+    "✅ **Label requested.** You will get it here on Discord as soon as it is ready. Please wait for that label.",
+  request: "🏷️ **Your shipping label can be requested.** Press Request Label below.",
+  add_to_batch: `📦 ${BATCH_CLOSING_LINE}`
+};
+
+// An inbound label of the old kind (Woovin) is neither: its own message says
+// what to do, so the embed only gets its button changed.
+function labelStateAfter(result) {
+  if (result?.batched || result?.held) return "batched";
+  return "requested";
+}
+
+function labelNoteAfter(result) {
+  if (result?.inbound && !result?.batched) return "";
+  return LABEL_NOTES[labelStateAfter(result)];
+}
+
+async function orderGoesToBatch(orderRecordId) {
+  if (!asText(orderRecordId)) return false;
+
+  try {
+    const { fields = {} } = await airtable(ORDERS_TABLE).find(orderRecordId);
+
+    if (fields["Ship Direct?"] === true || asText(fields["Inbound Status"]) === INBOUND_STATUS.received) return false;
+
+    return (await shippingRules().routeForOrder(fields)).route === "via_warehouse";
+  } catch (err) {
+    console.warn(`Could not tell where ${orderRecordId} goes, its embed offers a label:`, err.message);
+    return false;
+  }
 }
 
 /*
@@ -14166,22 +14238,12 @@ function consignmentInteractionHandler(client) {
         }
 
         await safeEditInteractionMessage(interaction, {
-          content: interaction.message.content,
+          content: labelNoteAfter(labelResult) || interaction.message.content,
           embeds: interaction.message.embeds,
           components: [
-            consignmentLabelButtonRow({ orderRecordId, state: "requested" })
+            consignmentLabelButtonRow({ orderRecordId, state: labelStateAfter(labelResult) })
           ]
         });
-
-        if (labelResult?.batched) {
-          await interaction.followUp({
-            content:
-              "📦 This pair goes to our warehouse first, so there is no label for the buyer. " +
-              "It was added to your **Inbound batch**: open your dashboard and ship all pairs " +
-              "in that batch together in ONE box, on the one return label you get there.",
-            flags: 64
-          }).catch(() => {});
-        }
 
         if (parcelSiblings.length) {
           await setParcelDealEmbedsState(parcelSiblings, {
@@ -36761,6 +36823,12 @@ app.post("/api/dashboard/request-label", async (req, res) => {
     const result = await requestConsignmentShippingLabel(orderRecordId);
 
     res.json(result);
+
+    // Pressed here, so his embed in Discord no longer offers it.
+    setParcelDealEmbedsState([{ record_id: orderRecordId }], {
+      state: labelStateAfter(result),
+      note: labelNoteAfter(result)
+    }).catch((err) => console.error("Deal embed after a dashboard label request:", err.message));
   } catch (err) {
     console.error("Dashboard request label failed:", err);
 
@@ -36966,6 +37034,12 @@ app.post("/api/dashboard/inbound-batch/remove", async (req, res) => {
     await airtable(ORDERS_TABLE).update(orderRecordId, { "Inbound Status": null });
 
     res.json({ ok: true });
+
+    // The button in Discord went dead when the pair was added; it works again.
+    const state = (await orderGoesToBatch(orderRecordId)) ? "add_to_batch" : "request";
+    setParcelDealEmbedsState([{ record_id: orderRecordId }], { state, note: LABEL_NOTES[state] }).catch((err) =>
+      console.error("Deal embed after leaving the batch:", err.message)
+    );
   } catch (err) {
     console.error("inbound-batch remove failed:", err);
     res.status(500).json({ error: "Failed to remove the pair from the batch", details: err.message });
