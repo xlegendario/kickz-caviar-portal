@@ -15391,7 +15391,8 @@ app.get("/api-access", (req, res) => {
 app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
-    app: "Kickz Caviar Portal"
+    app: "Kickz Caviar Portal",
+    commit: (process.env.RENDER_GIT_COMMIT || "").slice(0, 7)
   });
 });
 
