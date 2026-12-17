@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   blockingOfferOnStock,
   fitsShadeBudget,
+  marketplaceAskAmount,
   normalizeSourceType,
   isOpenForOffers,
   allowedVatTypesForMemberWtb,
@@ -196,4 +197,27 @@ test("a Shade Studios holder is weighed net against the budget", () => {
   assert.equal(fitsShadeBudget({ ...sale, vatType: "VAT21", sellerPrice: 70 }), false);
   assert.equal(fitsShadeBudget({ ...sale, budget: 0, vatType: "VAT0", sellerPrice: 77 }), false);
   assert.equal(fitsShadeBudget({ marketplace: "Woovin", budget: 78.57, vatType: "VAT0", sellerPrice: 77 }), false);
+});
+
+test("OBLIO and Sneaker Lane: the holder is asked directly, at the budget when he asks more", () => {
+  const oblio = { marketplace: "OBLIO", vatType: "VAT0" };
+
+  // ORD-039206, ORD-039510 and ORD-039530, which waited for OBLIO's Accept.
+  assert.equal(marketplaceAskAmount({ ...oblio, sellerPrice: 44, budget: 38 }), 38);
+  assert.equal(marketplaceAskAmount({ ...oblio, sellerPrice: 135, budget: 133.02 }), 133);
+  assert.equal(marketplaceAskAmount({ ...oblio, sellerPrice: 174, budget: 170.23 }), 170);
+
+  assert.equal(marketplaceAskAmount({ ...oblio, marketplace: "Sneaker Lane", sellerPrice: 60, budget: 65 }), 60);
+  assert.equal(marketplaceAskAmount({ ...oblio, vatType: "VAT21", sellerPrice: 121, budget: 100 }), 121);
+  assert.equal(marketplaceAskAmount({ ...oblio, vatType: "VAT21", sellerPrice: 130, budget: 100 }), 121);
+  assert.equal(marketplaceAskAmount({ ...oblio, sellerPrice: 44, budget: 38, lowerToBudget: false }), null);
+  assert.equal(marketplaceAskAmount({ ...oblio, sellerPrice: 44, budget: null }), null);
+});
+
+test("the other marketplaces keep their own rule", () => {
+  const sale = { vatType: "VAT0", budget: 78.57 };
+
+  assert.equal(marketplaceAskAmount({ ...sale, marketplace: "Shade Studios", sellerPrice: 77 }), 77);
+  assert.equal(marketplaceAskAmount({ ...sale, marketplace: "Shade Studios", sellerPrice: 79 }), null);
+  assert.equal(marketplaceAskAmount({ ...sale, marketplace: "Woovin", sellerPrice: 77 }), null);
 });

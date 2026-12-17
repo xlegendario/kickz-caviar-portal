@@ -113,7 +113,7 @@ import { airtableBuyerFields, buyerFromInput, buyerId as buyerNumberText, buyerO
 import { validateRegistration } from "./lib/registration.js";
 import {
   blockingOfferOnStock,
-  fitsShadeBudget,
+  marketplaceAskAmount,
   isOpenForOffers,
   normalizeSourceType,
   offerableVatTypes,
@@ -22651,37 +22651,41 @@ app.post("/api/consignment/auto-offer/create", async (req, res) => {
     const orderFieldsForOffer = orderRecordForOffer.fields || {};
 
     /*
-     * A Shade Studios sale has no store to ask: the buyer has paid and the
-     * price is fixed. A holder inside the budget is asked to confirm, the
-     * same request ask-consignors sends when the sale comes in, which is
-     * also what reaches a supplier through his API. Outside it, the rules
-     * below still apply.
+     * A marketplace sale has no store to ask: the buyer has paid and the
+     * price is fixed. The holder is asked to confirm, the same request
+     * ask-consignors sends when the sale comes in, which is also what
+     * reaches a supplier through his API. marketplaceAskAmount says on which
+     * marketplaces and at what amount; for the rest the rules below apply.
      */
-    if (
-      source.kind === "order" &&
-      fitsShadeBudget({
-        marketplace: asText(orderFieldsForOffer["Marketplace"]),
-        vatType: best.row.vat_type,
-        sellerPrice: best.sellerPrice,
-        budget: numberValue(orderFieldsForOffer["Marketplace Buying Budget"])
-      })
-    ) {
+    const marketplaceAsk = source.kind === "order"
+      ? marketplaceAskAmount({
+          marketplace: asText(orderFieldsForOffer["Marketplace"]),
+          vatType: best.row.vat_type,
+          sellerPrice: best.sellerPrice,
+          budget: numberValue(orderFieldsForOffer["Marketplace Buying Budget"]),
+          lowerToBudget: !best.isPartner && !best.isOwnStock
+        })
+      : null;
+
+    if (marketplaceAsk) {
       await airtable(SELLER_OFFERS_TABLE).update(createdOffer.id, {
-        "Offer Cost (Normalized)": best.sellerPrice,
+        // What he is paid when he confirms, so it is the amount he is shown.
+        "Seller Offer": marketplaceAsk,
+        "Offer Cost (Normalized)": marketplaceAsk,
         ...(holdFromStore ? { "Hold From Store?": false } : {})
       });
 
-      const shadeSeller = (await airtable(SELLERS_TABLE).find(best.row.seller_record_id)).fields || {};
+      const marketplaceSeller = (await airtable(SELLERS_TABLE).find(best.row.seller_record_id)).fields || {};
 
-      const shadeDelivery = await sendConsignmentOfferDiscordMessage({
+      const marketplaceDelivery = await sendConsignmentOfferDiscordMessage({
         inventoryId: best.row.id,
         forceConfirmation: true,
         seller: {
           seller_record_id: best.row.seller_record_id,
           seller_id: best.row.seller_id,
-          discord_id: asText(shadeSeller["Discord ID"]),
-          consignment_offer_channel_id: asText(shadeSeller["Consignment Offer Channel ID"]),
-          consignment_confirmation_channel_id: asText(shadeSeller["Consignment Confirmation Channel ID"])
+          discord_id: asText(marketplaceSeller["Discord ID"]),
+          consignment_offer_channel_id: asText(marketplaceSeller["Consignment Offer Channel ID"]),
+          consignment_confirmation_channel_id: asText(marketplaceSeller["Consignment Confirmation Channel ID"])
         },
         offer: {
           id: createdOffer.id,
@@ -22696,23 +22700,24 @@ app.post("/api/consignment/auto-offer/create", async (req, res) => {
           brand: best.row.brand,
           vat_type: best.row.vat_type,
           seller_price: best.sellerPrice,
-          offer_price: best.sellerPrice
+          offer_price: marketplaceAsk
         },
-        calculatedOfferPrice: best.sellerPrice,
+        calculatedOfferPrice: marketplaceAsk,
         sellerOfferRecordId: createdOffer.id
       });
 
-      await rememberConsignmentConfirmMessage(createdOffer.id, shadeDelivery);
+      await rememberConsignmentConfirmMessage(createdOffer.id, marketplaceDelivery);
 
       console.log(
-        `Shade Studios ${orderRecordId}: ${best.row.seller_id} asked to confirm ` +
-          `${moneySmartValue(best.sellerPrice)} ${best.row.vat_type}.`
+        `${asText(orderFieldsForOffer["Marketplace"])} ${orderRecordId}: ${best.row.seller_id} asked to confirm ` +
+          `${moneySmartValue(marketplaceAsk)} ${best.row.vat_type}.`
       );
 
       return res.json({
         ...baseResponse,
         held: false,
-        offer_cost_normalized: best.sellerPrice,
+        seller_price: marketplaceAsk,
+        offer_cost_normalized: marketplaceAsk,
         confirmation_sent: true
       });
     }
@@ -34597,7 +34602,12 @@ app.get("/api/dashboard/store-offers", async (req, res) => {
 
     const safeStoreName = escapeFormulaValue(storeName);
 
-    const orderRecords = await airtable(ORDERS_TABLE)
+    /*
+     * Without the marketplace sales. The store has sold that pair and the
+     * price is fixed; what is left is the consignor's confirmation, which is
+     * not the store's to give. OBLIO got Accept, Counter and Deny on them.
+     */
+    const orderRecords = (await airtable(ORDERS_TABLE)
       .select({
         filterByFormula: `AND(
           TRIM({Store Name} & '') = '${safeStoreName}',
@@ -34605,7 +34615,7 @@ app.get("/api/dashboard/store-offers", async (req, res) => {
           {Offer To Store} > 0
         )`
       })
-      .all();
+      .all()).filter((r) => !isMarketplaceConsignment(r.fields || {}));
 
     if (!orderRecords.length) {
       return res.json({ count: 0, items: [] });
@@ -34859,14 +34869,15 @@ app.get("/api/dashboard/store-counter-offers", async (req, res) => {
 
     const safeStoreName = escapeFormulaValue(storeName);
 
-    const myOrders = await airtable(ORDERS_TABLE)
+    // A marketplace sale is never the store's to answer, see store-offers.
+    const myOrders = (await airtable(ORDERS_TABLE)
       .select({
         filterByFormula: `AND(
           TRIM({Store Name} & '') = '${safeStoreName}',
           OR({Fulfillment Status} = 'Pending', {Fulfillment Status} = 'Outsource')
         )`
       })
-      .all();
+      .all()).filter((r) => !isMarketplaceConsignment(r.fields || {}));
 
     const myOrderIds = new Set(myOrders.map((r) => r.id));
 
