@@ -21747,10 +21747,11 @@ app.post("/api/internal/shipping-route", async (req, res) => {
 /*
  * NEW - whose address goes on this label as the sender.
  *
- * Asked by the WMS for every UPS label before it is stored. Only a
- * consignor UPS wants to see his own address from gets one, and only while
- * the pair is still with him: one that is here, or on its way here in a box,
- * leaves from Huizen on the label as it came.
+ * Asked by the WMS for every UPS label before it is stored. Every seller in
+ * a country with "Edit UPS Sender?" gets his own address on it, and only
+ * while the pair is still with him: one that is here, or on its way here in
+ * a box, leaves from Huizen on the label as it came. `required` tells the
+ * WMS to hold the label when the edit fails.
  */
 app.post("/api/internal/label-sender", async (req, res) => {
   if (!hasInternalSecret(req)) {
@@ -21768,9 +21769,9 @@ app.post("/api/internal/label-sender", async (req, res) => {
       return res.json({ ok: true, edit: false });
     }
 
-    const { seller } = await shippingRules().routeForOrder(fields);
+    const seller = await shippingRules().upsSenderForOrder(fields);
 
-    if (labelAction(seller, "UPS") !== "edit" || (await isOurOwnPair(fields))) {
+    if (!seller || (await isOurOwnPair(fields))) {
       return res.json({ ok: true, edit: false });
     }
 
@@ -21779,6 +21780,7 @@ app.post("/api/internal/label-sender", async (req, res) => {
     return res.json({
       ok: true,
       edit: true,
+      required: seller.required,
       seller_id: seller.sellerId,
       sender: Object.fromEntries(
         ["Address", "Zipcode", "City", "Country", "Country Code"].map((name) => [name, displayValue(address[name])])

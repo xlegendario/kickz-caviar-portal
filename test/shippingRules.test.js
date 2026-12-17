@@ -169,3 +169,34 @@ test("labelAction: what happens to a label that came in", () => {
   assert.equal(labelAction(edited, "DPD"), "hold");
   assert.equal(labelAction({ ...edited, editUps: false }, "UPS", "SE-00814"), "hold");
 });
+
+test("upsSenderForOrder: every country that is ticked, required only where UPS stops the parcel", async () => {
+  const sellers = {
+    recRares: { "Seller ID": "SE-00814", "Country Code": "RO" },
+    recSpain: { "Seller ID": "SE-00100", "Country Code": "ES" },
+    recFrance: { "Seller ID": "SE-00101", "Country Code": "FR" },
+    recHere: { "Seller ID": "SE-00781", "Country Code": "ES" }
+  };
+  const rules = createShippingRules({
+    airtable: fakeAirtable({
+      sellers: [{ id: "recRares", fields: sellers.recRares }],
+      merchants: sellers,
+      countries: [
+        { id: "ro", fields: { "Country Code": "RO", "UPS Own Sender Only?": true, "Edit UPS Sender?": true } },
+        { id: "es", fields: { "Country Code": "ES", "Edit UPS Sender?": true } },
+        { id: "fr", fields: { "Country Code": "FR" } }
+      ]
+    }),
+    sellersTable: "Sellers",
+    merchantsTable: "Merchants",
+    routingTable: "Routing",
+    dpdForCountry: async () => false
+  });
+  const sender = (id) => rules.upsSenderForOrder({ "Linked Seller ID": [id] });
+
+  assert.deepEqual(await sender("recRares"), { recordId: "recRares", sellerId: "SE-00814", required: true });
+  assert.deepEqual(await sender("recSpain"), { recordId: "recSpain", sellerId: "SE-00100", required: false });
+  assert.equal(await sender("recFrance"), null);
+  assert.equal(await sender("recHere"), null);
+  assert.equal(await rules.upsSenderForOrder({}), null);
+});
