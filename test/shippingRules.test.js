@@ -5,7 +5,8 @@ import {
   createShippingRules,
   inboundBatchCode,
   belongsToSeller,
-  orderSupplier
+  orderSupplier,
+  labelAction
 } from "../lib/shippingRules.js";
 
 const rares = { upsOwnOnly: true, dpdOwnOnly: true };
@@ -125,4 +126,46 @@ test("suppliersNotDirect: who has to go through the warehouse for a store we lab
   // DPD reaches Hungary, so Domi stays; the other two do not.
   const hidden = await rules.suppliersNotDirect({ "Label Made By": "Us", "Via Warehouse Allowed?": true });
   assert.deepEqual([...hidden].sort(), ["recJiri", "recRares"]);
+});
+
+test("suppliersNotDirect: nobody, once their UPS labels get their own address", async () => {
+  const rules = createShippingRules({
+    airtable: fakeAirtable({
+      sellers: [{ id: "recRares", fields: { "Seller ID": "SE-00814", "Country Code": "RO" } }],
+      merchants: { recWoovin: { "Label Made By": "Them", "Label Carrier": "DPD", "Via Warehouse Allowed?": true } },
+      countries: [
+        {
+          fields: {
+            "Country Code": "RO",
+            "UPS Own Sender Only?": true,
+            "DPD Own Sender Only?": true,
+            "Edit UPS Sender?": true
+          }
+        }
+      ]
+    }),
+    sellersTable: "Sellers",
+    merchantsTable: "Merchants",
+    routingTable: "Routing",
+    dpdForCountry: async () => false
+  });
+
+  assert.deepEqual([...(await rules.suppliersNotDirect({ "Label Made By": "Us" }))], []);
+
+  // DPD stays a label he cannot post.
+  const order = { Client: ["recWoovin"], "Linked Seller ID": ["recRares"] };
+  assert.equal((await rules.routeForOrder(order)).route, "via_warehouse");
+});
+
+test("labelAction: what happens to a label that came in", () => {
+  const edited = { ...rares, sellerId: "SE-00814", editUps: true };
+
+  assert.equal(labelAction(null, "UPS"), "send");
+  assert.equal(labelAction(domi, "DPD"), "send");
+  assert.equal(labelAction(domi, "UPS"), "hold");
+  assert.equal(labelAction(edited, "UPS"), "edit");
+  assert.equal(labelAction(edited, "UPS", "SE-00814"), "send");
+  assert.equal(labelAction(edited, "UPS", "SE-00035"), "edit");
+  assert.equal(labelAction(edited, "DPD"), "hold");
+  assert.equal(labelAction({ ...edited, editUps: false }, "UPS", "SE-00814"), "hold");
 });

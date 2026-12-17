@@ -32,7 +32,8 @@ import {
   createShippingRules,
   INBOUND_STATUS,
   inboundBatchCode,
-  belongsToSeller
+  belongsToSeller,
+  labelAction
 } from "./lib/shippingRules.js";
 import { createAsiaPartnerFlow } from "./lib/asiaPartner.js";
 
@@ -21712,11 +21713,9 @@ app.post("/api/internal/shipping-route", async (req, res) => {
       // label himself (ORD-038577, 11-12-2026: Jiri, edited sender).
       if (fields["Ship Direct?"] === true) return res.json({ ok: true, hold: false });
 
-      const cannotPost =
-        !!seller &&
-        ((labelCarrier === "UPS" && seller.upsOwnOnly) || (labelCarrier === "DPD" && seller.dpdOwnOnly));
+      const action = labelAction(seller, labelCarrier, asText(fields["Label Sender Edited For"]));
 
-      if (!cannotPost) return res.json({ ok: true, hold: false });
+      if (action === "send" || (await isOurOwnPair(fields))) return res.json({ ok: true, hold: false });
 
       await airtable(ORDERS_TABLE).update(
         orderRecordId,
@@ -21744,6 +21743,62 @@ app.post("/api/internal/shipping-route", async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
+
+/*
+ * NEW - whose address goes on this label as the sender.
+ *
+ * Asked by the WMS for every UPS label before it is stored. Only a
+ * consignor UPS wants to see his own address from gets one, and only while
+ * the pair is still with him: one that is here, or on its way here in a box,
+ * leaves from Huizen on the label as it came.
+ */
+app.post("/api/internal/label-sender", async (req, res) => {
+  if (!hasInternalSecret(req)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  try {
+    const orderRecordId = asText(req.body?.order_record_id);
+
+    if (!orderRecordId) return res.status(400).json({ error: "Missing order_record_id" });
+
+    const { fields = {} } = await airtable(ORDERS_TABLE).find(orderRecordId);
+
+    if (asText(fields["Inbound Status"]) || asText(fields["Inbound Tracking Number"])) {
+      return res.json({ ok: true, edit: false });
+    }
+
+    const { seller } = await shippingRules().routeForOrder(fields);
+
+    if (labelAction(seller, "UPS") !== "edit" || (await isOurOwnPair(fields))) {
+      return res.json({ ok: true, edit: false });
+    }
+
+    const { fields: address } = await airtable(SELLERS_TABLE).find(seller.recordId);
+
+    return res.json({
+      ok: true,
+      edit: true,
+      seller_id: seller.sellerId,
+      sender: Object.fromEntries(
+        ["Address", "Zipcode", "City", "Country", "Country Code"].map((name) => [name, displayValue(address[name])])
+      )
+    });
+  } catch (err) {
+    console.error("label-sender failed:", err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// A pair we own: Linked Seller ID is who we bought it from, not who posts it.
+async function isOurOwnPair(orderFields) {
+  const unitId = firstLinkedRecordId(orderFields["Linked Inventory Unit"]);
+  if (!unitId) return false;
+
+  const unit = await airtable(INVENTORY_UNITS_TABLE).find(unitId);
+
+  return unit.fields?.["Own Stock?"] === true;
+}
 
 app.post("/api/internal/marketplace/label-after-arrival", async (req, res) => {
   if (!hasInternalSecret(req)) {
