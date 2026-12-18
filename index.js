@@ -166,7 +166,8 @@ import {
   roundToNearestStep,
   storeDisplayDivisor,
   storeFacingVatType,
-  storeInputMultiplier
+  storeInputMultiplier,
+  orderOfferMargin,
 } from "./lib/pricing.js";
 
 dotenv.config();
@@ -29982,7 +29983,7 @@ function calculateStoreCustomOfferFromConsignmentBase(basePrice, orderFields = {
 
   const method = asText(firstLookupValue(orderFields["Offer Method"]));
   const percentage = Number(firstLookupValue(orderFields["Offer Percentage"]));
-  const margin = Number(firstLookupValue(orderFields["Offer Margin"]));
+  const margin = orderOfferMargin(orderFields);
 
   // The guards stay here because each caller answers a missing field
   // differently; only the arithmetic is shared. See storeMarginForward.
@@ -30031,7 +30032,7 @@ function calculateConsignmentBaseFromStoreOffer(storeOfferPrice, orderFields = {
 
   const method = asText(firstLookupValue(orderFields["Offer Method"]));
   const percentage = Number(firstLookupValue(orderFields["Offer Percentage"]));
-  const margin = Number(firstLookupValue(orderFields["Offer Margin"]));
+  const margin = orderOfferMargin(orderFields);
 
   if (method === "Firm Range") {
     if (!Number.isFinite(margin)) return null;
@@ -30254,9 +30255,7 @@ function calculateConsignmentOfferPrice(
     firstLookupValue(orderFields["Offer Percentage"])
   );
 
-  const margin = Number(
-    firstLookupValue(orderFields["Offer Margin"])
-  );
+  const margin = orderOfferMargin(orderFields);
 
   if (method !== "Firm Range" && (!Number.isFinite(percentage) || percentage <= 0)) {
     return null;

@@ -663,3 +663,12 @@ test("CAP: a Firm Range margin above the cap is never charged", () => {
     "the inverse still has to land on what the seller is paid"
   );
 });
+
+// A per-order override beats the store's Offer Margin (UNION full sets: 5).
+import { orderOfferMargin as _oom } from "../lib/pricing.js";
+test("orderOfferMargin: override wins, blank keeps the lookup", () => {
+  assert.equal(_oom({ "Offer Margin": [10] }), 10);
+  assert.equal(_oom({ "Offer Margin": [10], "Offer Margin Override": 5 }), 5);
+  assert.equal(_oom({ "Offer Margin": [10], "Offer Margin Override": 0 }), 10);
+  assert.ok(Number.isNaN(_oom({})));
+});
