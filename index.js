@@ -14842,6 +14842,41 @@ function sellerApiHolderRequests({ sources, sku, sizeKey, taxation, buyerSellerR
   };
 }
 
+/*
+ * Our own pair, as the consignment row a marketplace sale is confirmed on.
+ *
+ * The live buying sources leave our own_stock rows out, because the shop
+ * already lists the unit itself (kc_owned). An API order for one of our own
+ * pairs then had nobody to ask and went to Outsource, where the engine
+ * weighed the pair against the store's Maximum Buying Price: what the store
+ * would pay to resell at the price it had just paid us. ORD-039894: APLUG
+ * bought our 9060 at EUR 190, the engine allowed EUR 115, and our pair stayed
+ * on the shelf while the order went looking elsewhere.
+ *
+ * SneakerAsk sends the own_stock row along with the consignors, and
+ * askOrderConsignors confirms it by itself and links the unit we have. The
+ * same row is added here so an API sale goes the same way. A read error
+ * leaves it out: the order then takes the old route rather than failing.
+ */
+async function sellerApiOwnStockSources(sku, sizeKey) {
+  const { data, error } = await supabase
+    .from("consignment_inventory")
+    .select("id, seller_record_id, seller_id, product_name, sku, size, brand, vat_type, selling_price_suggested, quantity, image_url, own_stock")
+    .eq("own_stock", true)
+    .ilike("sku", sku)
+    .gt("quantity", 0)
+    .gt("selling_price_suggested", 0);
+
+  if (error) {
+    console.error(`[seller-api] own stock lookup for ${sku} ${sizeKey} failed:`, error.message);
+    return [];
+  }
+
+  return (data || [])
+    .filter((row) => normalizeSku(row.sku) === normalizeSku(sku) && getBuyingSizeKey(row.size) === sizeKey)
+    .map((row) => getBuyingConsignmentProduct(row));
+}
+
 // Two writes, apart: entering the engine's view arrives as a create, and the
 // automations that act on Outsource listen for a change (see sendToOutsource
 // in the marketplace services).
@@ -14880,7 +14915,7 @@ async function placeSellerApiStoreOrder({ store, sellerRecordId, sku, sizeKey, r
     await slowSuppliersForBuyer(sellerRecordId)
   );
   const { budget, requests, soldFrom } = sellerApiHolderRequests({
-    sources: liveSources,
+    sources: [...liveSources, ...(await sellerApiOwnStockSources(cleanSku, sizeKey))],
     sku: cleanSku,
     sizeKey,
     taxation: quoted.taxation,
