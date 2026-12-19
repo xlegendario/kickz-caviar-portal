@@ -11037,6 +11037,10 @@ const LABEL_NOTES = {
   add_to_batch: `📦 ${BATCH_CLOSING_LINE}`
 };
 
+const PARCEL_LABEL_MADE_NOTE =
+  "✅ The shipping label for this parcel has been made - " +
+  "it covers this item too. Everything goes in ONE box.";
+
 // An inbound label of the old kind (Woovin) is neither: its own message says
 // what to do, so the embed only gets its button changed.
 function labelStateAfter(result) {
@@ -14249,9 +14253,7 @@ function consignmentInteractionHandler(client) {
         if (parcelSiblings.length) {
           await setParcelDealEmbedsState(parcelSiblings, {
             state: "requested",
-            note:
-              "✅ The shipping label for this parcel has been made - " +
-              "it covers this item too. Everything goes in ONE box."
+            note: PARCEL_LABEL_MADE_NOTE
           });
         }
 
@@ -36854,6 +36856,8 @@ app.post("/api/dashboard/request-label", async (req, res) => {
       return res.status(400).json({ error: "Missing order_record_id" });
     }
 
+    // Asked before the label exists: afterwards nothing is waiting any more.
+    const siblings = await parcelSiblingsForOrder(orderRecordId).catch(() => []);
     const result = await requestConsignmentShippingLabel(orderRecordId);
 
     res.json(result);
@@ -36863,6 +36867,15 @@ app.post("/api/dashboard/request-label", async (req, res) => {
       state: labelStateAfter(result),
       note: labelNoteAfter(result)
     }).catch((err) => console.error("Deal embed after a dashboard label request:", err.message));
+
+    // Nor do the embeds of the other pairs in the box, as after a press in
+    // Discord. Not when this pair went to the batch: that is per pair.
+    if (siblings.length && labelStateAfter(result) === "requested" && !result?.inbound) {
+      setParcelDealEmbedsState(siblings, {
+        state: "requested",
+        note: PARCEL_LABEL_MADE_NOTE
+      }).catch((err) => console.error("Parcel embeds after a dashboard label request:", err.message));
+    }
   } catch (err) {
     console.error("Dashboard request label failed:", err);
 
