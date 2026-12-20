@@ -37,6 +37,14 @@ import {
 } from "./lib/shippingRules.js";
 import { createAsiaPartnerFlow } from "./lib/asiaPartner.js";
 import { sendAnsweredOrdersToOutsource } from "./lib/answeredOrders.js";
+import {
+  ANSWER,
+  OFFER_ALERT_FIELDS,
+  ORDER_ALERT_FIELDS,
+  ORDER_ALERT_FORMULA,
+  answerOf,
+  runOrderAlertsRound
+} from "./lib/orderAlerts.js";
 
 import compression from "compression";
 import { spawn } from "child_process";
@@ -680,7 +688,8 @@ async function rememberConsignmentConfirmMessage(sellerOfferRecordId, discordRes
 
   await airtable(SELLER_OFFERS_TABLE).update(sellerOfferRecordId, {
     "Consignment Confirm Channel ID": asText(discordResult.channelId),
-    "Consignment Confirm Message ID": asText(discordResult.messageId)
+    "Consignment Confirm Message ID": asText(discordResult.messageId),
+    "Consignor Asked At": new Date().toISOString()
   }).catch((err) =>
     console.error(
       `Failed to store consignment confirm message IDs for ${sellerOfferRecordId} (non-blocking):`,
@@ -3773,7 +3782,9 @@ async function notifyBuyerConsignmentWithdrawn(memberWtbRecordId) {
   return { ok: true };
 }
 
-async function denyConsignmentSellerOffer(sellerOfferRecordId) {
+// by: "consignor" when he pressed Deny himself; anything else is his system,
+// or us on his behalf (a paused supplier, a pair gone or dearer at his end).
+async function denyConsignmentSellerOffer(sellerOfferRecordId, { by = "supplier" } = {}) {
   const offerRecord = await airtable(SELLER_OFFERS_TABLE)
     .find(sellerOfferRecordId)
     .catch(() => null);
@@ -3786,8 +3797,17 @@ async function denyConsignmentSellerOffer(sellerOfferRecordId) {
     return { ok: false, reason: "already_confirmed" };
   }
 
+  // The first answer stands: a Deny after a day of silence is still silence.
+  const answered = offerRecord.fields?.["Consignor Answer"] ? answerOf(offerRecord) : null;
+
   await airtable(SELLER_OFFERS_TABLE).update(sellerOfferRecordId, {
     "Withdrawn?": true,
+    ...(answered
+      ? {}
+      : {
+          "Consignor Answer": by === "consignor" ? ANSWER.denied : ANSWER.supplier,
+          "Consignor Answer At": new Date().toISOString()
+        }),
     // Cleared so the guard's "already asked" check starts fresh: this
     // question has been answered, and a later accept on this stock should
     // ask again rather than assume someone is still thinking about it.
@@ -14324,7 +14344,7 @@ function consignmentInteractionHandler(client) {
       if (action === "deny_consignment_seller_offer") {
         await interaction.deferUpdate().catch(() => {});
 
-        const result = await denyConsignmentSellerOffer(offerId);
+        const result = await denyConsignmentSellerOffer(offerId, { by: "consignor" });
 
         await disableConsignmentDiscordButtons(
           interaction.channelId,
@@ -15061,6 +15081,50 @@ async function runAnsweredOrders() {
     });
   } finally {
     answeredOrdersRunning = false;
+  }
+}
+
+/*
+ * Orders sold on our stock without a pair: who let it go, and which ones are
+ * about to be late. The rules are in lib/orderAlerts.js.
+ */
+let orderAlertsRunning = false;
+
+async function runOrderAlerts() {
+  if (orderAlertsRunning) return;
+  orderAlertsRunning = true;
+
+  try {
+    await runOrderAlertsRound({
+      listOrders: () =>
+        airtable(ORDERS_TABLE).select({ fields: ORDER_ALERT_FIELDS, filterByFormula: ORDER_ALERT_FORMULA }).all(),
+      listOffers: async (ids) => {
+        const records = [];
+
+        for (let i = 0; i < ids.length; i += 50) {
+          records.push(...(await airtable(SELLER_OFFERS_TABLE)
+            .select({
+              fields: OFFER_ALERT_FIELDS,
+              filterByFormula: `OR(${ids.slice(i, i + 50).map((id) => `RECORD_ID() = '${id}'`).join(", ")})`
+            })
+            .all()));
+        }
+
+        return records;
+      },
+      updateOrder: (id, fields) => airtable(ORDERS_TABLE).update(id, fields),
+      updateOffer: (id, fields) => airtable(SELLER_OFFERS_TABLE).update(id, fields),
+      send: async (message) => {
+        const result = await callWmsInternal("/api/internal/ops-ping", {
+          ...message,
+          button: { label: "Open Processing", url: "https://portal.lojiq.io/admin#/store/processing" }
+        });
+
+        if (!result.ok) throw new Error(`WMS ops-ping ${result.status}: ${result.error || "no answer"}`);
+      }
+    });
+  } finally {
+    orderAlertsRunning = false;
   }
 }
 
@@ -42676,7 +42740,7 @@ app.post("/api/dashboard/consignment-deny", async (req, res) => {
     const channelId = asText(offerRecord.fields?.["Consignment Confirm Channel ID"]);
     const messageId = asText(offerRecord.fields?.["Consignment Confirm Message ID"]);
 
-    const result = await denyConsignmentSellerOffer(sellerOfferRecordId);
+    const result = await denyConsignmentSellerOffer(sellerOfferRecordId, { by: "consignor" });
 
     if (!result.ok) {
       return res.status(409).json({
@@ -52801,6 +52865,14 @@ app.listen(PORT, () => {
   cron.schedule("*/2 * * * *", () => {
     runAnsweredOrders().catch((err) =>
       console.error("[answered-orders] round failed:", err.message)
+    );
+  }, {
+    timezone: process.env.TZ || "Europe/Amsterdam"
+  });
+
+  cron.schedule("1-59/5 * * * *", () => {
+    runOrderAlerts().catch((err) =>
+      console.error("[order-alerts] round failed:", err.message)
     );
   }, {
     timezone: process.env.TZ || "Europe/Amsterdam"
