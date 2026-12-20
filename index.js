@@ -36,6 +36,7 @@ import {
   labelAction
 } from "./lib/shippingRules.js";
 import { createAsiaPartnerFlow } from "./lib/asiaPartner.js";
+import { sendAnsweredOrdersToOutsource } from "./lib/answeredOrders.js";
 
 import compression from "compression";
 import { spawn } from "child_process";
@@ -15029,6 +15030,37 @@ async function sellerApiStoreOrderTimeouts() {
     await sendSellerApiOrderToOutsource(record.id)
       .then(() => console.log(`[seller-api] ${record.fields?.["Order ID"] || record.id}: no confirmation in ${SELLER_API_PROCESSING_HOURS}h, to Outsource.`))
       .catch((err) => console.error(`[seller-api] timeout for ${record.id} failed:`, err.message));
+  }
+}
+
+/*
+ * A marketplace or API order on which every consignor asked has denied goes to
+ * Outsource right away instead of sitting out the 24 hour window. The rule is
+ * in lib/answeredOrders.js; the timeouts stay for consignors who do not answer.
+ */
+let answeredOrdersRunning = false;
+
+async function runAnsweredOrders() {
+  if (answeredOrdersRunning) return;
+  answeredOrdersRunning = true;
+
+  try {
+    await sendAnsweredOrdersToOutsource({
+      listOrders: () =>
+        airtable(ORDERS_TABLE)
+          .select({
+            fields: ["Order ID", "Marketplace", "Fulfillment Status", "Linked Inventory Unit", "Linked Seller Offers"],
+            filterByFormula:
+              `AND(RIGHT({Fulfillment Status} & '', 11) = ' Processing', ` +
+              `{Marketplace} != '', {Linked Inventory Unit} = '', {Linked Seller Offers} != '')`
+          })
+          .all(),
+      readOrder: (id) => airtable(ORDERS_TABLE).find(id),
+      readOffer: (id) => airtable(SELLER_OFFERS_TABLE).find(id),
+      toOutsource: sendSellerApiOrderToOutsource
+    });
+  } finally {
+    answeredOrdersRunning = false;
   }
 }
 
@@ -52764,6 +52796,15 @@ app.listen(PORT, () => {
   } else {
     console.log("[seller-api] webhook deliveries off - SELLER_API_WEBHOOKS=false");
   }
+
+  // Orders whose consignors have all said no, to Outsource without the wait.
+  cron.schedule("*/2 * * * *", () => {
+    runAnsweredOrders().catch((err) =>
+      console.error("[answered-orders] round failed:", err.message)
+    );
+  }, {
+    timezone: process.env.TZ || "Europe/Amsterdam"
+  });
 
   // Store orders placed through the API that nobody confirmed within a day.
   cron.schedule("*/15 * * * *", () => {
