@@ -28,6 +28,7 @@ import {
   orderPairsForForwarding,
   priceDifferences
 } from "./lib/partnerStock.js";
+import { createHolidayGate, holidayToday, onHolidayOn } from "./lib/holiday.js";
 import {
   createShippingRules,
   INBOUND_STATUS,
@@ -1719,10 +1720,9 @@ async function askOtherConsignorsForOrder({
 
   if (error) throw error;
 
-  const others = withoutContractLabelsRows(
-    holders,
-    await contractLabelsAllowedFor(orderFields)
-  ).filter((row) => asText(row.id) !== asText(askedInventoryId) && row.seller_record_id);
+  const others = (await withoutHolidayRows(
+    withoutContractLabelsRows(holders, await contractLabelsAllowedFor(orderFields))
+  )).filter((row) => asText(row.id) !== asText(askedInventoryId) && row.seller_record_id);
 
   if (!others.length) return { ok: true, asked: [] };
 
@@ -5707,6 +5707,21 @@ async function contractLabelsAllowedFor(orderFields) {
 function withoutContractLabelsRows(rows, allowed = false) {
   return allowed ? rows || [] : (rows || []).filter((row) => !row?.contract_labels_only);
 }
+
+/*
+ * Consignors who are away, and the stock we leave alone while they are.
+ *
+ * See lib/holiday.js. withoutHolidayRows sits beside the filter above on
+ * every path that picks somebody to ask, because the two say the same kind
+ * of thing: this row is not one we may act on right now.
+ */
+const holiday = createHolidayGate({
+  listSellers: (formula, fields) =>
+    airtable(SELLERS_TABLE).select({ filterByFormula: formula, fields }).all(),
+  log: (message) => console.log(`   ${message}`)
+});
+
+const withoutHolidayRows = (rows) => holiday.withoutHolidayRows(rows);
 
 let turumToken = "";
 let turumTokenUntil = 0;
@@ -16919,6 +16934,112 @@ async function setConsignmentInventoryRow({
   };
 }
 
+/*
+ * Holiday mode, set by the consignor himself.
+ *
+ * Two dates on his own record. While he is away his pairs are not listed
+ * on any marketplace or store shelf and nobody asks him to confirm one, and
+ * the day after the last date he is back on his own - see lib/holiday.js.
+ *
+ * His own record only: identifySellerForWrite, so it is his signed-in
+ * session or the Lojiq portal acting for a store's linked seller, and
+ * never a record id a browser simply names. A holiday is the one setting
+ * where that would let a seller quietly take a rival off sale.
+ *
+ * His stock is untouched. Nothing is deleted, no quantity is set to zero,
+ * and he can still add and edit while he is away - what stops is us acting
+ * on it.
+ */
+function holidaySellerFor(req, res) {
+  const identity = identifySellerForWrite(req);
+
+  if (identity.error) {
+    res.status(identity.status).json({ error: identity.error });
+
+    return null;
+  }
+
+  return asText(identity.sellerRecordId);
+}
+
+// "2026-12-23", or "" for a box the consignor left empty.
+function holidayDate(value) {
+  const text = asText(value).slice(0, 10);
+
+  if (!text) return "";
+
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) && !Number.isNaN(Date.parse(text)) ? text : null;
+}
+
+app.get("/api/consignment/holiday", async (req, res) => {
+  const sellerRecordId = holidaySellerFor(req, res);
+
+  if (!sellerRecordId) return;
+
+  try {
+    const record = await airtable(SELLERS_TABLE).find(sellerRecordId);
+    const from = asText(record.fields?.["Holiday From"]).slice(0, 10);
+    const until = asText(record.fields?.["Holiday Until"]).slice(0, 10);
+
+    res.json({
+      from,
+      until,
+      today: holidayToday(),
+      away: onHolidayOn(record.fields, holidayToday())
+    });
+  } catch (err) {
+    console.error("Could not read holiday mode:", err);
+    res.status(500).json({ error: "Could not read your holiday dates" });
+  }
+});
+
+app.post("/api/consignment/holiday", async (req, res) => {
+  const sellerRecordId = holidaySellerFor(req, res);
+
+  if (!sellerRecordId) return;
+
+  const from = holidayDate(req.body?.from);
+  const until = holidayDate(req.body?.until);
+
+  if (from === null || until === null) {
+    return res.status(400).json({ error: "A date has to look like 2026-12-23" });
+  }
+
+  /*
+   * An end before its start is a typo, not a holiday - and the filter would
+   * read it as nobody being away, so he would never find out.
+   */
+  if (from && until && until < from) {
+    return res.status(400).json({ error: "The last day cannot be before the first" });
+  }
+
+  try {
+    await airtable(SELLERS_TABLE).update(sellerRecordId, {
+      "Holiday From": from || null,
+      "Holiday Until": until || null
+    });
+
+    // So his own screen, and the next order, see it at once rather than
+    // within the minute the gate otherwise caches for.
+    holiday.forget();
+
+    const away = onHolidayOn(
+      { "Holiday From": from, "Holiday Until": until },
+      holidayToday()
+    );
+
+    console.log(
+      `🏖️ ${sellerRecordId} holiday mode ${from || "-"} to ${until || "-"}` +
+        `${away ? " (away now)" : ""}`
+    );
+
+    res.json({ ok: true, from, until, today: holidayToday(), away });
+  } catch (err) {
+    console.error("Could not save holiday mode:", err);
+    res.status(500).json({ error: "Could not save your holiday dates" });
+  }
+});
+
 app.post("/api/consignment/inventory/manual", async (req, res) => {
   try {
     const sellerRecordId = asText(req.body?.seller_record_id);
@@ -17990,10 +18111,10 @@ app.post("/api/consignment/offers/preview", async (req, res) => {
 
     // Turum ships on its own label to an address only bol and contract
     // stores give us; every other sale leaves those rows alone.
-    const inventoryRows = withoutContractLabelsRows(
+    const inventoryRows = await withoutHolidayRows(withoutContractLabelsRows(
       inventoryRowsAll,
       orderRecordId ? await contractLabelsAllowedFor(orderFields) : false
-    );
+    ));
 
     const offers = (inventoryRows || []).map((row) => {
       const sellerPrice = Number(row.selling_price_suggested);
@@ -18093,10 +18214,10 @@ app.post("/api/consignment/pre-offer/calculate", async (req, res) => {
 
     // Turum ships on its own label to an address only bol and contract
     // stores give us; every other sale leaves those rows alone.
-    const inventoryRows = withoutContractLabelsRows(
+    const inventoryRows = await withoutHolidayRows(withoutContractLabelsRows(
       inventoryRowsAll,
       await contractLabelsAllowedFor(orderFields)
-    );
+    ));
 
     const validRows = (inventoryRows || [])
       .map((row) => {
@@ -22457,12 +22578,12 @@ app.post("/api/consignment/auto-offer/create", async (req, res) => {
 
     // Turum ships on its own label to an address only bol and contract
     // stores give us; every other sale leaves those rows alone.
-    const inventoryRows = withoutContractLabelsRows(
+    const inventoryRows = await withoutHolidayRows(withoutContractLabelsRows(
       inventoryRowsAll,
       source.kind === "order"
         ? await contractLabelsAllowedFor((await airtable(ORDERS_TABLE).find(orderRecordId)).fields || {})
         : false
-    );
+    ));
 
     // Same winner the pre-offer flow picked: lowest normalized price.
     // getConsignmentComparePrice is the identical normalization the
@@ -26795,10 +26916,10 @@ app.post("/api/consignment/offers/create", async (req, res) => {
 
     // Turum ships on its own label to an address only bol and contract
     // stores give us; every other sale leaves those rows alone.
-    const inventoryRows = withoutContractLabelsRows(
+    const inventoryRows = await withoutHolidayRows(withoutContractLabelsRows(
       inventoryRowsAll,
       await contractLabelsAllowedFor(orderRecord.fields || {})
-    );
+    ));
 
     const results = [];
 

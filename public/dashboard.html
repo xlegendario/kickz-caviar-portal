@@ -378,6 +378,45 @@
     </div>
   </div>
 
+  <div class="dashboard-modal hidden" id="consignmentHolidayModal">
+    <div class="dashboard-modal-backdrop" data-consignment-holiday-close></div>
+
+    <div class="dashboard-modal-card">
+      <button class="dashboard-modal-close" type="button" data-consignment-holiday-close>×</button>
+
+      <h2>Holiday Mode</h2>
+      <p>
+        Going away? Tell us which days and we stop listing your pairs and stop
+        asking you to confirm one. Your stock stays exactly as it is, and you are
+        back by yourself the day after the last one.
+      </p>
+
+      <form id="consignmentHolidayForm" class="dashboard-modal-form">
+        <label>
+          First day away
+          <input id="consignmentHolidayFrom" type="date" />
+        </label>
+
+        <label>
+          Last day away
+          <input id="consignmentHolidayUntil" type="date" />
+        </label>
+
+        <button type="submit" class="dashboard-issue-submit-btn">
+          Save
+        </button>
+
+        <button type="button" class="dashboard-refresh-btn" id="consignmentHolidayClearBtn">
+          I am back now
+        </button>
+
+        <div class="dashboard-form-success" id="consignmentHolidaySuccess"></div>
+
+        <div class="dashboard-form-error" id="consignmentHolidayError"></div>
+      </form>
+    </div>
+  </div>
+
   <div class="dashboard-modal hidden" id="consignmentCsvModal">
     <div class="dashboard-modal-backdrop" data-consignment-csv-close></div>
   

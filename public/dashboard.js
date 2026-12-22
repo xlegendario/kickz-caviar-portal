@@ -521,6 +521,13 @@ const consignmentAddSizeRowBtn = document.getElementById("consignmentAddSizeRowB
 const consignmentAddAnotherProductBtn = document.getElementById("consignmentAddAnotherProductBtn");
 const consignmentAddStockError = document.getElementById("consignmentAddStockError");
 const consignmentAddStockSuccess = document.getElementById("consignmentAddStockSuccess");
+const consignmentHolidayModal = document.getElementById("consignmentHolidayModal");
+const consignmentHolidayForm = document.getElementById("consignmentHolidayForm");
+const consignmentHolidayFrom = document.getElementById("consignmentHolidayFrom");
+const consignmentHolidayUntil = document.getElementById("consignmentHolidayUntil");
+const consignmentHolidayClearBtn = document.getElementById("consignmentHolidayClearBtn");
+const consignmentHolidayError = document.getElementById("consignmentHolidayError");
+const consignmentHolidaySuccess = document.getElementById("consignmentHolidaySuccess");
 const consignmentCsvModal = document.getElementById("consignmentCsvModal");
 const consignmentCsvForm = document.getElementById("consignmentCsvForm");
 const consignmentCsvMode = document.getElementById("consignmentCsvMode");
@@ -4784,6 +4791,10 @@ async function loadDashboardData() {
         <button class="dashboard-refresh-btn consignment-desktop-only" type="button" id="consignmentOpenCsvUploadBtn">
           + Upload CSV
         </button>
+
+        <button class="dashboard-refresh-btn" type="button" id="consignmentOpenHolidayBtn">
+          Holiday Mode
+        </button>
       </div>
     `);
     
@@ -6029,6 +6040,73 @@ function closeConsignmentCsvModal() {
   consignmentCsvModal.classList.add("hidden");
 }
 
+/*
+ * Holiday mode: the days this consignor is away.
+ *
+ * While he is away his pairs are not listed anywhere and nobody asks him to
+ * confirm one. His stock is left exactly as it is - he can still add and
+ * edit - and the day after the last day he is back without having to come
+ * here and switch anything off.
+ *
+ * The dates are his own, off the session: this screen never says whose.
+ */
+function showConsignmentHoliday(data) {
+  consignmentHolidayFrom.value = data?.from || "";
+  consignmentHolidayUntil.value = data?.until || "";
+
+  consignmentHolidaySuccess.textContent = data?.away
+    ? `You are on holiday mode${data.until ? ` until ${data.until}` : ""}. Nothing of yours is listed and nobody will ask you to ship.`
+    : "";
+}
+
+async function openConsignmentHolidayModal() {
+  consignmentHolidayError.textContent = "";
+  consignmentHolidaySuccess.textContent = "";
+  consignmentHolidayModal.classList.remove("hidden");
+
+  try {
+    const response = await fetch("/api/consignment/holiday");
+    const data = await response.json();
+
+    if (!response.ok) throw new Error(data.error || "Could not read your holiday dates");
+
+    showConsignmentHoliday(data);
+  } catch (err) {
+    consignmentHolidayError.textContent = err.message;
+  }
+}
+
+function closeConsignmentHolidayModal() {
+  consignmentHolidayModal.classList.add("hidden");
+}
+
+async function saveConsignmentHoliday(from, until) {
+  consignmentHolidayError.textContent = "";
+  consignmentHolidaySuccess.textContent = "";
+
+  try {
+    const response = await fetch("/api/consignment/holiday", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ from, until })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) throw new Error(data.error || "Could not save your holiday dates");
+
+    showConsignmentHoliday(data);
+
+    if (!data.away) {
+      consignmentHolidaySuccess.textContent = data.from || data.until
+        ? "Saved. Your stock keeps selling until the first day."
+        : "Holiday mode is off. Your stock is back on sale.";
+    }
+  } catch (err) {
+    consignmentHolidayError.textContent = err.message;
+  }
+}
+
 function openConsignmentEditStockModal(button) {
   consignmentEditStockError.textContent = "";
   consignmentEditStockId.value = button.dataset.consignmentEditId || "";
@@ -6269,6 +6347,12 @@ dashboardContent.addEventListener("click", (event) => {
 
   if (csvButton) {
     openConsignmentCsvModal("add");
+  }
+
+  const holidayButton = event.target.closest("#consignmentOpenHolidayBtn");
+
+  if (holidayButton) {
+    openConsignmentHolidayModal();
   }
 });
 
@@ -7619,6 +7703,21 @@ document.querySelectorAll("[data-consignment-add-close]").forEach((button) => {
 
 document.querySelectorAll("[data-consignment-csv-close]").forEach((button) => {
   button.addEventListener("click", closeConsignmentCsvModal);
+});
+
+document.querySelectorAll("[data-consignment-holiday-close]").forEach((button) => {
+  button.addEventListener("click", closeConsignmentHolidayModal);
+});
+
+consignmentHolidayForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveConsignmentHoliday(consignmentHolidayFrom.value, consignmentHolidayUntil.value);
+});
+
+// Back early. Clearing both dates is the whole of it, so he never has to
+// work out what to type to undo a holiday.
+consignmentHolidayClearBtn?.addEventListener("click", () => {
+  saveConsignmentHoliday("", "");
 });
 
 document.querySelectorAll("[data-consignment-edit-close]").forEach((button) => {
