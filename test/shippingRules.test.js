@@ -20,6 +20,18 @@ test("the same rule as the listing sync", () => {
   assert.equal(shippingRoute(domi, { madeBy: "Them", carrier: "UPS", viaAllowed: true }).route, "via_warehouse");
 });
 
+test("a store that asked for one carrier on our labels gets only that one (APLUG: UPS)", () => {
+  const aplug = { madeBy: "Us", carrier: "UPS" };
+
+  assert.deepEqual(shippingRoute(domi, { madeBy: "Us" }, { dpdReachable: true }).carriers, ["DPD"]);
+  assert.equal(shippingRoute(domi, aplug, { dpdReachable: true }).route, "blocked");
+  assert.deepEqual(shippingRoute({ ...domi, editUps: true }, aplug, { dpdReachable: true }), {
+    route: "direct",
+    carriers: ["UPS"],
+    editSender: true
+  });
+});
+
 function fakeAirtable({ sellers, merchants, countries }) {
   return (table) => ({
     select: () => ({ all: async () => (table === "Sellers" ? sellers : table === "Routing" ? countries || [] : []) }),
